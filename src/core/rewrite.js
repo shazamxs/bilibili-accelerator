@@ -533,16 +533,28 @@
   // With Akamai as the fixed server, a primary URL the rules would send there
   // can't be swapped onto it (rewriteUrlDetail's refusedHost). Bilibili often
   // issued the same representation an Akamai URL among its backups, though:
-  // put that one first and the primary in its place, so the player's first
-  // request reaches Akamai as issued and its failover still has a host that
-  // works. Only a fixed server can be Akamai; auto selection hands the rules a
-  // UPOS target, so the player's backup order is left alone there
+  // put that one first, so the player's first request reaches Akamai as
+  // issued. Only a fixed server can be Akamai; auto selection hands the rules
+  // a UPOS target, so the player's backup order is left alone there
   // (docs/vod-routing.md, "Not doing").
+  //
+  // What follows Akamai in the list depends on the mode. In force mode, the
+  // other hosts' URLs go, wherever Akamai stood. That is what force mode does
+  // with any other fixed server, whose backups all become that server, so a
+  // failed request is retried on it. Kept as a fallback, mirrorcosov was cold
+  // whenever Akamai faltered: in an Auckland session it missed the player's
+  // first-byte deadline on all 4 retries it was sent, about 2 s each. In
+  // bad-only mode, the primary takes the Akamai URL's place.
   function promoteIssuedAkamai(entry, config, tracker) {
     const target = selectTarget(config);
     if (!isAkamaiHost(target)) {
       return;
     }
+    const force = config.mode === "force";
+    const onTarget = function onTarget(candidate) {
+      const url = typeof candidate === "string" ? parseUrl(candidate) : null;
+      return !!url && isOnHost(url, target);
+    };
     let recorded = false;
     URL_LIST_KEYS.forEach(function promote(keys) {
       const primary = entry[keys[0]];
@@ -550,19 +562,28 @@
       if (typeof primary !== "string" || !Array.isArray(backups)) {
         return;
       }
-      const index = backups.findIndex(function isIssuedForTarget(candidate) {
-        const url = typeof candidate === "string" ? parseUrl(candidate) : null;
-        return !!url && isOnHost(url, target);
-      });
+      if (onTarget(primary)) {
+        if (force && !backups.every(onTarget)) {
+          entry[keys[1]] = backups.filter(onTarget);
+          tracker.changed = true;
+        }
+        return;
+      }
+      const index = backups.findIndex(onTarget);
       if (index === -1 || !rewriteUrlDetail(primary, config).refusedHost) {
         return;
       }
       const issued = backups[index];
       // A new array: the two spellings may share one in a payload built in JS.
-      const reordered = backups.slice();
-      reordered[index] = primary;
+      let rest;
+      if (force) {
+        rest = backups.filter(function (candidate, i) { return i !== index && onTarget(candidate); });
+      } else {
+        rest = backups.slice();
+        rest[index] = primary;
+      }
       entry[keys[0]] = issued;
-      entry[keys[1]] = reordered;
+      entry[keys[1]] = rest;
       tracker.changed = true;
       if (!recorded) {
         recorded = true;

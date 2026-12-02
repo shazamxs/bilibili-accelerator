@@ -61,6 +61,27 @@
 
   const HISTORY_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
   const RECENT_FAILURE_MS = 60 * 60 * 1000;
+
+  // Hosts that fail outright are set aside for the region, so a viewer whose
+  // network can't use a mirror stops paying a race for it on every video.
+  // Refused (an HTTP 4xx the page could read: the host won't take this
+  // signature from here) is a statement by the host, and rests a day.
+  // Unreachable (no response at all) is often structural, a name that won't
+  // resolve, but the same failure comes from a network switching or a request
+  // the browser cancelled, so it starts at three hours, as does a timeout
+  // with nothing delivered, which may be the hour in China. Each further
+  // failure in a row doubles the rest, up to a week, so a host that never
+  // answers is soon checked only weekly, and any delivery clears it. Which
+  // hosts these are differs by country and network, which is why it is
+  // learned rather than listed.
+  const SET_ASIDE_MS = Object.freeze({
+    refused: 24 * 60 * 60 * 1000,
+    unreachable: 3 * 60 * 60 * 1000,
+    timeout: 3 * 60 * 60 * 1000
+  });
+  const SET_ASIDE_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+  // Bytes that show a host delivers, however slowly.
+  const DELIVERED_BYTES = 64 * 1024;
   const EXPLORE_RATE = 0.2;
   const UNKNOWN_HOST_MBPS = 10;
 
@@ -364,16 +385,36 @@
     return !!(rec && rec.lastFailAt && now - rec.lastFailAt < RECENT_FAILURE_MS);
   }
 
+  // When a host's rest ends, or 0. Worked out from the failure on record
+  // rather than stored, so a change to the rests above also applies to hosts
+  // set aside before it.
+  function setAsideUntil(history, host) {
+    const rec = history && history.hosts && history.hosts[host];
+    const base = rec && rec.streak > 0 && SET_ASIDE_MS[rec.lastKind];
+    if (!base || !(rec.lastFailAt >= 0)) {
+      return 0;
+    }
+    return rec.lastFailAt + Math.min(SET_ASIDE_MAX_MS, base * Math.pow(2, rec.streak - 1));
+  }
+
+  function isSetAside(history, host, now) {
+    return setAsideUntil(history, host) > now;
+  }
+
   // Two hosts to race against the current one. The other issued host comes
   // first until it has been measured this session: it is the player's own
   // alternative and sometimes the best. The rest go by history, with unknown
   // hosts scored as ordinary so they still get tried, and one pick in five
   // drawn at random so history keeps learning.
   //
-  // Ties, which is every host before any history exists, go to mainland
-  // mirrors. Bilibili assigns one overseas edge per region, so the overseas
-  // mirrors it did not issue see little of that region's traffic and are cold,
-  // while a mainland mirror sits next to origin and holds every file.
+  // Ties, which is every host before any history exists, go first to the
+  // hosts Bilibili issued, then to mainland mirrors. Bilibili assigns its
+  // overseas edges per region, so the ones it issued carry that region's
+  // traffic, while the overseas mirrors it did not issue see little of it and
+  // are cold; a mainland mirror sits next to origin and holds every file.
+  //
+  // Hosts set aside for the region (isSetAside) are left out, except the ones
+  // Bilibili issued for this video: those are the player's own URLs.
   //   input: { candidates, current, issued, measured, failed, lost, history,
   //            now, random }
   function pickChallengers(input) {
@@ -383,11 +424,20 @@
     const failed = i.failed || {};
     const lost = i.lost || {};
     const measured = i.measured || {};
-    const pool = (i.candidates || []).filter(function (h) {
+    const issued = i.issued || [];
+    const usable = function (h) {
       return h && h !== i.current && !(failed[h] >= ERROR_LIMIT) &&
-        !(lost[h] && now - lost[h] < LOST_RACE_REST_MS);
-    });
-    if (!pool.length) {
+        !(issued.indexOf(h) === -1 && isSetAside(i.history, h, now));
+    };
+    const resting = function (h) { return !!(lost[h] && now - lost[h] < LOST_RACE_REST_MS); };
+    const pool = (i.candidates || []).filter(function (h) { return usable(h) && !resting(h); });
+    // A host resting after a lost race is a second choice, not out of the
+    // running: when nobody else is left, racing it again beats not racing.
+    // In an Auckland session the video hung on a failing Akamai for a minute
+    // with races that had no contenders, while the one mainland mirror that
+    // could carry it (39 Mbps, once reached) sat out its rest.
+    const benched = (i.candidates || []).filter(function (h) { return usable(h) && resting(h); });
+    if (!pool.length && !benched.length) {
       return [];
     }
     const failedLately = function (h) { return recentlyFailed(i.history, h, now) ? 1 : 0; };
@@ -401,13 +451,15 @@
       const s = historyScore(i.history, h);
       return s == null ? typical : s;
     };
+    const notIssued = function (h) { return issued.indexOf(h) === -1 ? 1 : 0; };
     const overseas = function (h) { return describeHost(h).region === "overseas" ? 1 : 0; };
     // Hosts that failed within the hour go last, whatever they scored before.
     const ordered = pool.slice().sort(function (a, b) {
-      return (failedLately(a) - failedLately(b)) || (score(b) - score(a)) || (overseas(a) - overseas(b));
+      return (failedLately(a) - failedLately(b)) || (score(b) - score(a)) ||
+        (notIssued(a) - notIssued(b)) || (overseas(a) - overseas(b));
     });
     const picks = [];
-    (i.issued || []).forEach(function (h) {
+    issued.forEach(function (h) {
       if (picks.length < 1 && pool.indexOf(h) !== -1 && !measured[h]) {
         picks.push(h);
       }
@@ -423,6 +475,13 @@
         picks[1] = rest[Math.floor(rand() * rest.length) % rest.length];
       }
     }
+    benched.slice().sort(function (a, b) {
+      return (score(b) - score(a)) || (lost[a] - lost[b]);
+    }).forEach(function (h) {
+      if (picks.length < 2 && picks.indexOf(h) === -1) {
+        picks.push(h);
+      }
+    });
     return picks;
   }
 
@@ -498,6 +557,69 @@
     return h;
   }
 
+  // What one fetch of a fragment range says about a host:
+  //   "ok"           it delivered what was asked
+  //   "slow"         it delivered something (DELIVERED_BYTES or more), not all
+  //   "refused"      HTTP 4xx: it won't serve this signature from here
+  //   "unreachable"  the request failed before any response (DNS, TCP, TLS)
+  //   "timeout"      anything else that delivered next to nothing
+  //   null           cut short on purpose; nothing learned
+  //   r: { ok, status, bytes, timedOut, cut }
+  function fetchOutcome(r) {
+    if (!r) {
+      return null;
+    }
+    if (r.ok) {
+      return "ok";
+    }
+    if (r.bytes >= DELIVERED_BYTES) {
+      return "slow";
+    }
+    if (r.cut) {
+      return null;
+    }
+    if (r.status >= 400 && r.status < 500) {
+      return "refused";
+    }
+    if (!r.status && !r.timedOut && !r.bytes) {
+      return "unreachable";
+    }
+    return "timeout";
+  }
+
+  // Keep a fetch outcome in the region's history: a delivery clears a host's
+  // failure streak, an outright failure sets it aside (see SET_ASIDE_MS).
+  function recordOutcome(history, host, outcome, now) {
+    const h = history && typeof history === "object" ? history : {};
+    h.hosts = h.hosts || {};
+    const rec = h.hosts[host] || { mbps: 0, n: 0, at: now };
+    // skipUntil was stored by the first build of this; the rest is now
+    // worked out from the failure on record.
+    delete rec.skipUntil;
+    if (outcome === "ok" || outcome === "slow") {
+      delete rec.streak;
+      delete rec.lastKind;
+    } else if (SET_ASIDE_MS[outcome]) {
+      rec.streak = (rec.streak || 0) + 1;
+      rec.lastFailAt = now;
+      rec.lastKind = outcome;
+    }
+    h.hosts[host] = rec;
+    return h;
+  }
+
+  // The pool mirrors worth a reachability check for this representation:
+  // the ones a host swap can reach, minus what Bilibili issued (the player
+  // uses those already) and what is set aside for the region.
+  function surveyTargets(rep, pool, history, now) {
+    if (!rep) {
+      return [];
+    }
+    return candidatesFor(rep, pool).filter(function (h) {
+      return rep.issued.indexOf(h) === -1 && !isSetAside(history, h, now);
+    });
+  }
+
   // ---- labels ---------------------------------------------------------------
 
   const VENDORS = { cos: "tencent", ali: "alibaba", hw: "huawei", tx: "tencent", akam: "akamai" };
@@ -545,8 +667,15 @@
     nextCooldown,
     historyScore,
     recentlyFailed,
+    isSetAside,
+    setAsideUntil,
     recordSample,
     recordFailure,
+    fetchOutcome,
+    recordOutcome,
+    surveyTargets,
+    SET_ASIDE_MS,
+    SET_ASIDE_MAX_MS,
     describeHost
   };
 });

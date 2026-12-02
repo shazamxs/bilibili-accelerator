@@ -172,8 +172,9 @@ test("pickChallengers tries the other issued host first, then history", () => {
     candidates: [COSOV, AKAM, HW, ALI, TFHW], current: COSOV, issued: [COSOV, AKAM],
     measured: { [AKAM]: true }, failed: {}, lost: { [HW]: 900 }, history, now: 1000, random: () => 0.99
   });
-  assert.deepEqual(later, [TFHW, ALI],
-    "a host that just lost a race rests; once measured, the issued alternative competes on history");
+  assert.deepEqual(later, [TFHW, AKAM],
+    "a host that just lost a race rests; once measured, the issued alternative competes on history " +
+    "(with none of its own it scores as typical, and wins the tie with ALI as an issued host)");
 });
 
 test("pickChallengers skips failed hosts, rates recent failures low and explores", () => {
@@ -277,19 +278,130 @@ test("describeHost names the region and cloud for the panel", () => {
   assert.equal(routing.describeHost("example.com").region, null);
 });
 
-test("with no history, mainland mirrors come before overseas mirrors that were not issued", () => {
+test("with no history, issued hosts come first, then mainland mirrors, then overseas mirrors that were not issued", () => {
   const ALIOV = "upos-sz-mirroraliov.bilivideo.com";
   const HWOV = "upos-sz-mirrorhwov.bilivideo.com";
   const picks = routing.pickChallengers({
     candidates: [COSOV, AKAM, ALIOV, HWOV, ALI, TFHW, HW], current: COSOV, issued: [COSOV, AKAM],
     measured: { [AKAM]: true }, failed: {}, lost: {}, history: {}, now: 1000, random: () => 0.99
   });
-  assert.deepEqual(picks, [ALI, TFHW],
-    "an overseas mirror Bilibili did not assign to this viewer is almost always cold");
+  assert.deepEqual(picks, [AKAM, ALI],
+    "Bilibili assigned Akamai to this region; an overseas mirror it did not assign is almost always cold");
   const learned = routing.pickChallengers({
     candidates: [COSOV, ALIOV, ALI, TFHW], current: COSOV, issued: [COSOV],
     measured: {}, failed: {}, lost: {}, now: 1000, random: () => 0.99,
     history: { hosts: { [ALIOV]: { mbps: 60, n: 3, at: 1000 }, [ALI]: { mbps: 8, n: 3, at: 1000 } } }
   });
   assert.equal(learned[0], ALIOV, "history overrides the default once it has measured something");
+});
+
+// ---- region memory: hosts that can't be used from here ----------------------
+
+const OV_ALI = "upos-sz-mirroraliov.bilivideo.com";
+const HOUR = 60 * 60 * 1000;
+
+test("fetchOutcome tells a refused, unreachable or timed-out host from a slow one", () => {
+  // The cases from an Auckland session.
+  assert.equal(routing.fetchOutcome({ ok: true, status: 206, bytes: 786432 }), "ok");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 0, bytes: 478 * 1024, timedOut: true }), "slow",
+    "mirrorcos sent 478 KB in 4 s: slow, not broken");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 403, bytes: 0 }), "refused",
+    "mirroraliov would not take the mirrorcosov signature from there");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 0, bytes: 0, timedOut: false }), "unreachable",
+    "mirrorhwov does not resolve");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 0, bytes: 0, timedOut: true }), "timeout",
+    "a mainland mirror sent nothing in 4 s");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 503, bytes: 0 }), "timeout",
+    "a 5xx is the server's moment, not a verdict on the host");
+  assert.equal(routing.fetchOutcome({ ok: false, status: 0, bytes: 1000, cut: true }), null,
+    "a contender cut short on purpose teaches nothing");
+});
+
+test("a host that fails outright is set aside, longer each time it fails again, and a delivery clears it", () => {
+  let history = routing.recordOutcome({}, OV_ALI, "refused", 0);
+  assert.equal(routing.isSetAside(history, OV_ALI, 23 * HOUR), true);
+  assert.equal(routing.isSetAside(history, OV_ALI, 24 * HOUR), false, "refused: a day");
+
+  history = routing.recordOutcome(history, OV_ALI, "refused", 30 * HOUR);
+  assert.equal(routing.setAsideUntil(history, OV_ALI), 30 * HOUR + 48 * HOUR, "twice in a row: two days");
+  for (let i = 0; i < 6; i += 1) {
+    history = routing.recordOutcome(history, OV_ALI, "refused", 100 * HOUR);
+  }
+  assert.equal(routing.setAsideUntil(history, OV_ALI), 100 * HOUR + 7 * 24 * HOUR, "never more than a week");
+
+  history = routing.recordOutcome(history, OV_ALI, "ok", 101 * HOUR);
+  assert.equal(routing.isSetAside(history, OV_ALI, 101 * HOUR), false);
+  assert.equal(history.hosts[OV_ALI].streak, undefined, "a delivery starts the count again");
+
+  const timedOut = routing.recordOutcome({}, HW, "timeout", 0);
+  assert.equal(routing.setAsideUntil(timedOut, HW), 3 * HOUR, "nothing in 4 s may be the hour in China: three hours");
+  const unreachable = routing.recordOutcome({}, HW, "unreachable", 0);
+  assert.equal(routing.setAsideUntil(unreachable, HW), 3 * HOUR,
+    "no response may be the browser cancelling or the network changing: three hours, doubling from there");
+  const slow = routing.recordOutcome(timedOut, HW, "slow", HOUR);
+  assert.equal(routing.isSetAside(slow, HW, HOUR), false, "a slow delivery is still a delivery");
+});
+
+test("a rule change applies to hosts set aside before it", () => {
+  // The first build stored skipUntil, and set an unreachable host aside for a
+  // day. The rest is worked out from the failure now, so those records come
+  // out of their rest on the current rule.
+  const history = { hosts: { [HW]: {
+    mbps: 4.7, n: 5.9, at: 0, streak: 1, lastKind: "unreachable", lastFailAt: 0, skipUntil: 24 * HOUR
+  } } };
+  assert.equal(routing.isSetAside(history, HW, 2 * HOUR), true);
+  assert.equal(routing.isSetAside(history, HW, 3 * HOUR), false, "three hours, not the day it was stored with");
+  const next = routing.recordOutcome(history, HW, "unreachable", 10 * HOUR);
+  assert.equal(next.hosts[HW].skipUntil, undefined, "the stored end is dropped on the next write");
+  assert.equal(routing.setAsideUntil(next, HW), 10 * HOUR + 6 * HOUR);
+});
+
+test("pickChallengers leaves set-aside hosts out, but never one Bilibili issued", () => {
+  const now = 10 * HOUR;
+  const history = { hosts: {
+    [ALI]: { mbps: 0, n: 0, at: 0, streak: 1, lastKind: "timeout", lastFailAt: now },
+    [HW]: { mbps: 0, n: 0, at: 0, streak: 1, lastKind: "unreachable", lastFailAt: now },
+    // Refused two hours ago: still set aside, no longer "failed lately".
+    [AKAM]: { mbps: 3.6, n: 1, at: 0, streak: 1, lastKind: "refused", lastFailAt: now - 2 * HOUR }
+  } };
+  const picks = routing.pickChallengers({
+    candidates: [COSOV, AKAM, ALI, HW, TFHW], current: COSOV, issued: [COSOV, AKAM],
+    measured: { [AKAM]: true }, failed: {}, lost: {}, history, now, random: () => 0.99
+  });
+  assert.deepEqual(picks, [AKAM, TFHW],
+    "ALI and HW are set aside; Akamai is the player's own URL, and wins the tie with an unknown mirror");
+});
+
+test("a resting host fills a challenger slot when nobody else is left", () => {
+  // From an Auckland session: on Akamai, with the pool set aside and both
+  // other hosts resting after the first race, three races had no contenders.
+  const now = 30000;
+  const history = { hosts: {
+    [HW]: { mbps: 0, n: 0, at: 0, streak: 1, lastKind: "timeout", lastFailAt: now },
+    [TFHW]: { mbps: 0, n: 0, at: 0, streak: 1, lastKind: "timeout", lastFailAt: now },
+    [ALI]: { mbps: 6.6, n: 4, at: 0 },
+    [COSOV]: { mbps: 5.6, n: 7, at: 0 }
+  } };
+  const picks = routing.pickChallengers({
+    candidates: [COSOV, AKAM, ALI, HW, TFHW], current: AKAM, issued: [COSOV, AKAM],
+    measured: { [COSOV]: true }, failed: {}, lost: { [ALI]: 20000, [COSOV]: 20000 }, history, now,
+    random: () => 0.99
+  });
+  assert.deepEqual(picks, [ALI, COSOV], "both are resting, and both are better than no race");
+
+  const withOther = routing.pickChallengers({
+    candidates: [COSOV, AKAM, ALI, TFHW], current: AKAM, issued: [COSOV, AKAM],
+    measured: { [COSOV]: true }, failed: {}, lost: { [ALI]: 20000 }, now, random: () => 0.99,
+    history: { hosts: { [ALI]: { mbps: 6.6, n: 4, at: 0 }, [COSOV]: { mbps: 5.6, n: 7, at: 0 } } }
+  });
+  assert.deepEqual(withOther, [COSOV, TFHW], "a host not resting still goes first; the rest only fill");
+});
+
+test("surveyTargets lists the pool mirrors a swap can reach, minus issued and set-aside hosts", () => {
+  const table = routing.buildTable(playurl());
+  const rep = Object.values(table.reps).find((r) => r.kind === "video");
+  const history = { hosts: { [OV_ALI]: { mbps: 0, n: 0, at: 0, streak: 1, lastKind: "refused", lastFailAt: 0 } } };
+  assert.deepEqual(routing.surveyTargets(rep, [COSOV, OV_ALI, ALI, HW, AKAM], history, HOUR), [ALI, HW]);
+  assert.deepEqual(routing.surveyTargets(rep, [COSOV, OV_ALI, ALI, HW, AKAM], history, 25 * HOUR), [OV_ALI, ALI, HW],
+    "once the rest is over, the host is checked again");
 });

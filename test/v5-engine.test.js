@@ -88,6 +88,11 @@ function loadEngine(opts) {
     fetches.push(call);
     return new Promise((resolve, reject) => {
       const id = setTimeoutF(() => {
+        if (spec.fail) {
+          // DNS, TCP or TLS failure: fetch rejects with no response at all.
+          reject(new TypeError("Failed to fetch"));
+          return;
+        }
         let sent = false;
         resolve({
           status: spec.status,
@@ -422,9 +427,11 @@ test("a race that finds nothing clearly faster changes nothing, and waits longer
   await env.advance(10000);
   assert.equal(env.fetches.length, 2, "no second race inside the 15 s cooldown");
   await env.advance(6000);
-  assert.equal(env.fetches.length, 4, "after it, two hosts not yet tried");
-  assert.equal(env.fetches.slice(2).some((f) => f.host === AKAM || f.host === ALI), false,
-    "the hosts that just lost rest for a minute");
+  assert.equal(env.fetches.length, 4, "after it, a second race");
+  assert.equal(env.fetches.slice(2).some((f) => f.host === AKAM), false,
+    "the host that lost to another contender rests for a minute");
+  assert.equal(env.fetches.slice(2).some((f) => f.host === ALI), true,
+    "the fastest contender lost only to the margin, and is raced again beside a host not yet tried");
   await env.advance(5000);
   assert.equal(env.api.getDiagnostics().session.activeHost, null, "3.5 s for 768 KB is no better either");
   await env.advance(20000);
@@ -599,4 +606,129 @@ test("a manual test switches when the current host is 1.5x slower on the same by
   const incumbent = race.contenders.find((c) => c.incumbent);
   assert.equal(incumbent.host, COSOV);
   assert.ok(incumbent.ms >= 600 && incumbent.ms < 1000, "its time is the margin it failed to beat: " + incumbent.ms);
+});
+
+// ---- region memory -------------------------------------------------------------
+
+const ALIOV = "upos-sz-mirroraliov.bilivideo.com";
+const HWOV = "upos-sz-mirrorhwov.bilivideo.com";
+const TFHW = "upos-tf-all-hw.bilivideo.com";
+
+test("a host that refuses the signature is set aside for the region, and the next video doesn't race it", async () => {
+  const race = { [AKAM]: { ms: 1500, status: 206 }, [ALI]: { ms: 300, status: 403 } };
+  const first = loadEngine({ race });
+  first.parse(playurl());
+  await slowStart(first);
+  await first.advance(3000);
+  const memory = first.api.getDiagnostics().regionMemory.hosts;
+  assert.equal(memory[ALI].lastFailure, "refused");
+  assert.ok(memory[ALI].setAsideUntil, "set aside for a day");
+  assert.equal(memory[AKAM].setAsideUntil, null);
+
+  // A new page in the same region reads what the first one learned.
+  const next = loadEngine({ race, storage: Object.fromEntries(first.store) });
+  next.parse(playurl());
+  await slowStart(next);
+  await next.advance(3000);
+  const raced = next.fetches.map((f) => f.host);
+  assert.equal(raced.includes(ALI), false, "the refused host is not raced again");
+  assert.ok(raced.includes(AKAM));
+  assert.ok(raced.includes(TFHW), "the next mainland mirror takes its slot");
+});
+
+test("once a day, a healthy session checks which pool mirrors answer from here, and sets the rest aside", async () => {
+  const env = loadEngine({ race: {
+    [ALIOV]: { ms: 300, status: 403 },
+    [HWOV]: { ms: 50, fail: true },
+    [ALI]: { ms: 4500, status: 206 },
+    [HW]: { ms: 400, status: 206 }
+  } });
+  env.parse(playurl());
+  env.video.ahead = 60;
+  const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+  await env.advance(100);
+  x.progress(999999);
+  x.finish(206, 1000000);
+
+  await env.advance(20000);
+  assert.equal(env.fetches.length, 0, "nothing in the first 30 s of a video");
+  await env.advance(11000);
+  const checks = env.fetches.filter((f) => f.init.headers.Range === "bytes=0-65535");
+  assert.equal(checks.length, 7, "every pool mirror but the issued one");
+  assert.equal(checks.some((f) => f.host === COSOV || f.host === AKAM), false);
+
+  await env.advance(5000);
+  const memory = env.api.getDiagnostics().regionMemory;
+  assert.ok(memory.checkedAt);
+  assert.equal(memory.hosts[ALIOV].lastFailure, "refused");
+  assert.equal(memory.hosts[HWOV].lastFailure, "unreachable");
+  assert.equal(memory.hosts[ALI].lastFailure, "timeout");
+  assert.ok(memory.hosts[ALIOV].setAsideUntil && memory.hosts[HWOV].setAsideUntil && memory.hosts[ALI].setAsideUntil);
+  assert.equal(memory.hosts[HW].setAsideUntil, null, "a host that answered stays in");
+  assert.equal(memory.hosts[HW].mbps, null, "64 KB is reach, not rate: no speed is recorded");
+  assert.equal(memory.lastCheck.hosts.length, 7);
+
+  await env.advance(120000);
+  assert.equal(env.fetches.length, 7, "one check a day");
+});
+
+test("a check cut short by leaving or hiding the page keeps what answered and sets nothing aside", async () => {
+  // Leaving the page cancels every request in flight. In an Auckland session
+  // that set four reachable mainland mirrors aside as unreachable.
+  const env = loadEngine({ race: {
+    [ALIOV]: { ms: 300, status: 403 },
+    [ALI]: { ms: 400, status: 206 },
+    // Still in flight when the page goes: the browser cancels them.
+    [HW]: { ms: 2500, fail: true },
+    [TFHW]: { ms: 2500, fail: true }
+  } });
+  env.parse(playurl());
+  env.video.ahead = 60;
+  const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+  await env.advance(100);
+  x.finish(206, 1000000);
+  await env.advance(30500);
+  assert.equal(env.fetches.length, 7, "the check is under way");
+
+  await env.advance(1000);
+  env.document.hidden = true;
+  await env.advance(4000);
+  const memory = env.api.getDiagnostics().regionMemory;
+  const setAside = (host) => !!(memory.hosts[host] && memory.hosts[host].setAsideUntil);
+  assert.equal(memory.lastCheck.interrupted, true);
+  assert.equal(setAside(HW) || setAside(TFHW), false, "a cancelled request says nothing about the host");
+  assert.equal(setAside(ALIOV), false, "even a 403 waits for a check that ran to the end");
+  assert.equal(memory.lastCheck.hosts.find((h) => h.host === ALI).outcome, "ok", "what answered is kept");
+  assert.equal(memory.checkedAt, null, "not counted as done: the next visible session checks again");
+
+  env.document.hidden = false;
+  await env.advance(1000);
+  assert.ok(env.fetches.length > 7, "checked again once the page is back");
+});
+
+test("no reachability check with a thin buffer, in a hidden tab, or under fixed selection", async () => {
+  const play = async (env) => {
+    env.parse(playurl());
+    const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+    await env.advance(100);
+    x.finish(206, 1000000);
+  };
+  const thin = loadEngine();
+  await play(thin);
+  thin.video.ahead = 8;
+  await thin.advance(40000);
+  assert.equal(thin.fetches.length, 0, "a buffer under 20 s");
+
+  const hidden = loadEngine();
+  await play(hidden);
+  hidden.video.ahead = 60;
+  hidden.document.hidden = true;
+  await hidden.advance(40000);
+  assert.equal(hidden.fetches.length, 0, "a hidden tab");
+
+  const fixed = loadEngine({ config: { selection: "fixed", mode: "force", pcdnHost: ALI } });
+  await play(fixed);
+  fixed.video.ahead = 60;
+  await fixed.advance(40000);
+  assert.equal(fixed.fetches.length, 0, "fixed selection");
 });

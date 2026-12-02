@@ -551,16 +551,28 @@
   // With Akamai as the fixed server, a primary URL the rules would send there
   // can't be swapped onto it (rewriteUrlDetail's refusedHost). Bilibili often
   // issued the same representation an Akamai URL among its backups, though:
-  // put that one first and the primary in its place, so the player's first
-  // request reaches Akamai as issued and its failover still has a host that
-  // works. Only a fixed server can be Akamai; auto selection hands the rules a
-  // UPOS target, so the player's backup order is left alone there
+  // put that one first, so the player's first request reaches Akamai as
+  // issued. Only a fixed server can be Akamai; auto selection hands the rules
+  // a UPOS target, so the player's backup order is left alone there
   // (docs/vod-routing.md, "Not doing").
+  //
+  // What follows Akamai in the list depends on the mode. In force mode, the
+  // other hosts' URLs go, wherever Akamai stood. That is what force mode does
+  // with any other fixed server, whose backups all become that server, so a
+  // failed request is retried on it. Kept as a fallback, mirrorcosov was cold
+  // whenever Akamai faltered: in an Auckland session it missed the player's
+  // first-byte deadline on all 4 retries it was sent, about 2 s each. In
+  // bad-only mode, the primary takes the Akamai URL's place.
   function promoteIssuedAkamai(entry, config, tracker) {
     const target = selectTarget(config);
     if (!isAkamaiHost(target)) {
       return;
     }
+    const force = config.mode === "force";
+    const onTarget = function onTarget(candidate) {
+      const url = typeof candidate === "string" ? parseUrl(candidate) : null;
+      return !!url && isOnHost(url, target);
+    };
     let recorded = false;
     URL_LIST_KEYS.forEach(function promote(keys) {
       const primary = entry[keys[0]];
@@ -568,19 +580,28 @@
       if (typeof primary !== "string" || !Array.isArray(backups)) {
         return;
       }
-      const index = backups.findIndex(function isIssuedForTarget(candidate) {
-        const url = typeof candidate === "string" ? parseUrl(candidate) : null;
-        return !!url && isOnHost(url, target);
-      });
+      if (onTarget(primary)) {
+        if (force && !backups.every(onTarget)) {
+          entry[keys[1]] = backups.filter(onTarget);
+          tracker.changed = true;
+        }
+        return;
+      }
+      const index = backups.findIndex(onTarget);
       if (index === -1 || !rewriteUrlDetail(primary, config).refusedHost) {
         return;
       }
       const issued = backups[index];
       // A new array: the two spellings may share one in a payload built in JS.
-      const reordered = backups.slice();
-      reordered[index] = primary;
+      let rest;
+      if (force) {
+        rest = backups.filter(function (candidate, i) { return i !== index && onTarget(candidate); });
+      } else {
+        rest = backups.slice();
+        rest[index] = primary;
+      }
       entry[keys[0]] = issued;
-      entry[keys[1]] = reordered;
+      entry[keys[1]] = rest;
       tracker.changed = true;
       if (!recorded) {
         recorded = true;
@@ -817,6 +838,27 @@
 
   const HISTORY_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
   const RECENT_FAILURE_MS = 60 * 60 * 1000;
+
+  // Hosts that fail outright are set aside for the region, so a viewer whose
+  // network can't use a mirror stops paying a race for it on every video.
+  // Refused (an HTTP 4xx the page could read: the host won't take this
+  // signature from here) is a statement by the host, and rests a day.
+  // Unreachable (no response at all) is often structural, a name that won't
+  // resolve, but the same failure comes from a network switching or a request
+  // the browser cancelled, so it starts at three hours, as does a timeout
+  // with nothing delivered, which may be the hour in China. Each further
+  // failure in a row doubles the rest, up to a week, so a host that never
+  // answers is soon checked only weekly, and any delivery clears it. Which
+  // hosts these are differs by country and network, which is why it is
+  // learned rather than listed.
+  const SET_ASIDE_MS = Object.freeze({
+    refused: 24 * 60 * 60 * 1000,
+    unreachable: 3 * 60 * 60 * 1000,
+    timeout: 3 * 60 * 60 * 1000
+  });
+  const SET_ASIDE_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+  // Bytes that show a host delivers, however slowly.
+  const DELIVERED_BYTES = 64 * 1024;
   const EXPLORE_RATE = 0.2;
   const UNKNOWN_HOST_MBPS = 10;
 
@@ -1120,16 +1162,36 @@
     return !!(rec && rec.lastFailAt && now - rec.lastFailAt < RECENT_FAILURE_MS);
   }
 
+  // When a host's rest ends, or 0. Worked out from the failure on record
+  // rather than stored, so a change to the rests above also applies to hosts
+  // set aside before it.
+  function setAsideUntil(history, host) {
+    const rec = history && history.hosts && history.hosts[host];
+    const base = rec && rec.streak > 0 && SET_ASIDE_MS[rec.lastKind];
+    if (!base || !(rec.lastFailAt >= 0)) {
+      return 0;
+    }
+    return rec.lastFailAt + Math.min(SET_ASIDE_MAX_MS, base * Math.pow(2, rec.streak - 1));
+  }
+
+  function isSetAside(history, host, now) {
+    return setAsideUntil(history, host) > now;
+  }
+
   // Two hosts to race against the current one. The other issued host comes
   // first until it has been measured this session: it is the player's own
   // alternative and sometimes the best. The rest go by history, with unknown
   // hosts scored as ordinary so they still get tried, and one pick in five
   // drawn at random so history keeps learning.
   //
-  // Ties, which is every host before any history exists, go to mainland
-  // mirrors. Bilibili assigns one overseas edge per region, so the overseas
-  // mirrors it did not issue see little of that region's traffic and are cold,
-  // while a mainland mirror sits next to origin and holds every file.
+  // Ties, which is every host before any history exists, go first to the
+  // hosts Bilibili issued, then to mainland mirrors. Bilibili assigns its
+  // overseas edges per region, so the ones it issued carry that region's
+  // traffic, while the overseas mirrors it did not issue see little of it and
+  // are cold; a mainland mirror sits next to origin and holds every file.
+  //
+  // Hosts set aside for the region (isSetAside) are left out, except the ones
+  // Bilibili issued for this video: those are the player's own URLs.
   //   input: { candidates, current, issued, measured, failed, lost, history,
   //            now, random }
   function pickChallengers(input) {
@@ -1139,11 +1201,20 @@
     const failed = i.failed || {};
     const lost = i.lost || {};
     const measured = i.measured || {};
-    const pool = (i.candidates || []).filter(function (h) {
+    const issued = i.issued || [];
+    const usable = function (h) {
       return h && h !== i.current && !(failed[h] >= ERROR_LIMIT) &&
-        !(lost[h] && now - lost[h] < LOST_RACE_REST_MS);
-    });
-    if (!pool.length) {
+        !(issued.indexOf(h) === -1 && isSetAside(i.history, h, now));
+    };
+    const resting = function (h) { return !!(lost[h] && now - lost[h] < LOST_RACE_REST_MS); };
+    const pool = (i.candidates || []).filter(function (h) { return usable(h) && !resting(h); });
+    // A host resting after a lost race is a second choice, not out of the
+    // running: when nobody else is left, racing it again beats not racing.
+    // In an Auckland session the video hung on a failing Akamai for a minute
+    // with races that had no contenders, while the one mainland mirror that
+    // could carry it (39 Mbps, once reached) sat out its rest.
+    const benched = (i.candidates || []).filter(function (h) { return usable(h) && resting(h); });
+    if (!pool.length && !benched.length) {
       return [];
     }
     const failedLately = function (h) { return recentlyFailed(i.history, h, now) ? 1 : 0; };
@@ -1157,13 +1228,15 @@
       const s = historyScore(i.history, h);
       return s == null ? typical : s;
     };
+    const notIssued = function (h) { return issued.indexOf(h) === -1 ? 1 : 0; };
     const overseas = function (h) { return describeHost(h).region === "overseas" ? 1 : 0; };
     // Hosts that failed within the hour go last, whatever they scored before.
     const ordered = pool.slice().sort(function (a, b) {
-      return (failedLately(a) - failedLately(b)) || (score(b) - score(a)) || (overseas(a) - overseas(b));
+      return (failedLately(a) - failedLately(b)) || (score(b) - score(a)) ||
+        (notIssued(a) - notIssued(b)) || (overseas(a) - overseas(b));
     });
     const picks = [];
-    (i.issued || []).forEach(function (h) {
+    issued.forEach(function (h) {
       if (picks.length < 1 && pool.indexOf(h) !== -1 && !measured[h]) {
         picks.push(h);
       }
@@ -1179,6 +1252,13 @@
         picks[1] = rest[Math.floor(rand() * rest.length) % rest.length];
       }
     }
+    benched.slice().sort(function (a, b) {
+      return (score(b) - score(a)) || (lost[a] - lost[b]);
+    }).forEach(function (h) {
+      if (picks.length < 2 && picks.indexOf(h) === -1) {
+        picks.push(h);
+      }
+    });
     return picks;
   }
 
@@ -1254,6 +1334,69 @@
     return h;
   }
 
+  // What one fetch of a fragment range says about a host:
+  //   "ok"           it delivered what was asked
+  //   "slow"         it delivered something (DELIVERED_BYTES or more), not all
+  //   "refused"      HTTP 4xx: it won't serve this signature from here
+  //   "unreachable"  the request failed before any response (DNS, TCP, TLS)
+  //   "timeout"      anything else that delivered next to nothing
+  //   null           cut short on purpose; nothing learned
+  //   r: { ok, status, bytes, timedOut, cut }
+  function fetchOutcome(r) {
+    if (!r) {
+      return null;
+    }
+    if (r.ok) {
+      return "ok";
+    }
+    if (r.bytes >= DELIVERED_BYTES) {
+      return "slow";
+    }
+    if (r.cut) {
+      return null;
+    }
+    if (r.status >= 400 && r.status < 500) {
+      return "refused";
+    }
+    if (!r.status && !r.timedOut && !r.bytes) {
+      return "unreachable";
+    }
+    return "timeout";
+  }
+
+  // Keep a fetch outcome in the region's history: a delivery clears a host's
+  // failure streak, an outright failure sets it aside (see SET_ASIDE_MS).
+  function recordOutcome(history, host, outcome, now) {
+    const h = history && typeof history === "object" ? history : {};
+    h.hosts = h.hosts || {};
+    const rec = h.hosts[host] || { mbps: 0, n: 0, at: now };
+    // skipUntil was stored by the first build of this; the rest is now
+    // worked out from the failure on record.
+    delete rec.skipUntil;
+    if (outcome === "ok" || outcome === "slow") {
+      delete rec.streak;
+      delete rec.lastKind;
+    } else if (SET_ASIDE_MS[outcome]) {
+      rec.streak = (rec.streak || 0) + 1;
+      rec.lastFailAt = now;
+      rec.lastKind = outcome;
+    }
+    h.hosts[host] = rec;
+    return h;
+  }
+
+  // The pool mirrors worth a reachability check for this representation:
+  // the ones a host swap can reach, minus what Bilibili issued (the player
+  // uses those already) and what is set aside for the region.
+  function surveyTargets(rep, pool, history, now) {
+    if (!rep) {
+      return [];
+    }
+    return candidatesFor(rep, pool).filter(function (h) {
+      return rep.issued.indexOf(h) === -1 && !isSetAside(history, h, now);
+    });
+  }
+
   // ---- labels ---------------------------------------------------------------
 
   const VENDORS = { cos: "tencent", ali: "alibaba", hw: "huawei", tx: "tencent", akam: "akamai" };
@@ -1301,8 +1444,15 @@
     nextCooldown,
     historyScore,
     recentlyFailed,
+    isSetAside,
+    setAsideUntil,
     recordSample,
     recordFailure,
+    fetchOutcome,
+    recordOutcome,
+    surveyTargets,
+    SET_ASIDE_MS,
+    SET_ASIDE_MAX_MS,
     describeHost
   };
 });
@@ -1332,6 +1482,8 @@
   const REVEAL_HOTZONE = 150;
   const REVEAL_TIMEOUT = 2600;
   const STALL_GRACE_MS = 2500;
+  // A wait for data that starts this soon after a seek belongs to the seek.
+  const SEEK_WAIT_MS = 1500;
   const ENGINE_TICK_MS = 500;
   // After a synthetic timeout the player retries the same range at once. If
   // no retry shows up this soon, the technique isn't working in this browser
@@ -1343,6 +1495,12 @@
   const MANUAL_SPACING_MS = 10000;
   const VERDICT_NOTE_MS = 12000;
   const MAX_SESSIONS = 4;
+  // Once a day per region, while a video plays with a healthy buffer, the
+  // engine checks that each pool mirror answers at all from this network.
+  const SURVEY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const SURVEY_BYTES = 64 * 1024;
+  const SURVEY_AFTER_MS = 30000;
+  const SURVEY_MIN_BUFFER_S = 20;
 
   const nativeJsonParse = JSON.parse;
   const nativeFetch = root.fetch;
@@ -1354,6 +1512,8 @@
   let observedContainer = null;
   let watchedVideo = null;
   let stallTimer = null;
+  let lastSeekAt = null;       // when the viewer last moved the playhead
+  let waitingSince = null;     // when the current wait for data began
 
   const state = {
     rewrites: [],
@@ -1361,6 +1521,7 @@
     lastSource: "",
     status: "idle",
     stalls: 0,
+    seekStalls: 0,
     switches: 0,
     races: 0,
     p2pBlocked: 0,
@@ -1592,7 +1753,7 @@
     }
     state.lastSource = source;
     state.rewriteCount += rewrites.length;
-    state.rewrites = state.rewrites.concat(rewrites.map(function mapRewrite(item) {
+    rewrites.forEach(function mapRewrite(item) {
       // Keep only bare host + reason — never the full media URL. Segment URLs
       // carry the viewer's mid, buvid, IP-derived oi and signed tokens, and the
       // diagnostics report is built to be pasted into public issues. Redacting
@@ -1601,14 +1762,26 @@
       if (fromHost && P2P_REASONS.indexOf(item.reason) !== -1) {
         state.p2pAvoided[fromHost] = true;
       }
-      return {
+      const entry = {
         at: new Date().toISOString(),
         source,
         reason: item.reason,
         fromHost,
         toHost: core.hostOf(item.url)
       };
-    })).slice(-50);
+      // One playurl rewrites every representation the same way; a run of
+      // identical entries is one line with a count, so the report shows what
+      // happened instead of fifteen copies of it.
+      const last = state.rewrites[state.rewrites.length - 1];
+      if (last && last.source === entry.source && last.reason === entry.reason &&
+          last.fromHost === entry.fromHost && last.toHost === entry.toHost) {
+        last.count = (last.count || 1) + 1;
+        last.at = entry.at;
+      } else {
+        state.rewrites.push(entry);
+      }
+    });
+    state.rewrites = state.rewrites.slice(-50);
     if (state.status === "idle") {
       state.status = "smooth";
     }
@@ -2055,8 +2228,21 @@
     hiddenSpans: [],
     stalling: false,
     timer: null,
-    rendered: ""
+    rendered: "",
+    surveying: false,
+    leaving: false              // the page is being unloaded
   };
+
+  // Whether a failed fetch says anything about the host. Leaving the page
+  // cancels every request in flight, and a hidden tab is throttled; either
+  // way the failure is the browser's. In an Auckland session, four mainland
+  // mirrors that are slow from there, not dead, failed with no response within
+  // 1.8 s of a reachability check, most likely cut off by the move to the next
+  // video. They were set aside for a day, while the one that had answered
+  // went on to carry that video at 39 Mbps.
+  function failuresCount() {
+    return !engine.leaving && !document.hidden;
+  }
 
   function autoRouting() {
     return config.enabled && config.mode !== "off" && config.selection === "auto";
@@ -2085,6 +2271,7 @@
       table: { cid, reps: {} },
       requiredBps: 0,
       assigned: null,        // the host the player used first
+      firstVideoAt: null,    // when the player first asked for a video fragment
       lastHost: null,        // the host of the latest video request
       active: null,          // where the engine routes; null leaves the player's URLs alone
       fallback: null,
@@ -2105,6 +2292,7 @@
       races: [],
       switches: [],
       stalls: 0,
+      seekStalls: 0,
       verdict: null
     };
   }
@@ -2209,6 +2397,9 @@
       session.lastHost = req.host;
       if (!session.assigned) {
         session.assigned = req.host;
+      }
+      if (session.firstVideoAt === null) {
+        session.firstVideoAt = req.startedAt;
       }
       if (rep && rep.bandwidth > session.requiredBps) {
         session.requiredBps = rep.bandwidth;
@@ -2380,7 +2571,89 @@
         }
       }
     }
+    if (session && !session.racing) {
+      maybeSurvey(session, now);
+    }
     refreshStatus();
+  }
+
+  // Which pool mirrors answer at all from this network differs by country
+  // and provider: from one, a mirror doesn't resolve, refuses a swapped
+  // signature with 403, or sends nothing within the race timeout. Races
+  // learn that too, but only by spending a stall on it. So once a day per
+  // region, after the video has played for a while with a healthy buffer,
+  // fetch 64 KB of the current file from each pool mirror not already set
+  // aside, all at once. Hosts that fail are set aside for the region
+  // (routing.recordOutcome) and races stop trying them. 64 KB is mostly
+  // round trip, so this says whether a host answers, never how fast it is:
+  // no speed sample is kept, and races still decide between the hosts left.
+  function maybeSurvey(session, now) {
+    if (engine.surveying || !autoRouting() || !isPlayerPage() || document.hidden ||
+        typeof nativeFetch !== "function" || session.firstVideoAt === null ||
+        now - session.firstVideoAt < SURVEY_AFTER_MS) {
+      return false;
+    }
+    const wall = Date.now();
+    if (wall - (engine.history.surveyedAt || 0) < SURVEY_INTERVAL_MS || bufferAhead() < SURVEY_MIN_BUFFER_S) {
+      return false;
+    }
+    const rep = session.lastVideoKey ? session.table.reps[session.lastVideoKey] : null;
+    if (!rep) {
+      return false;
+    }
+    const hosts = routing.surveyTargets(rep, config.candidatePool, engine.history, wall);
+    const previousCheck = engine.history.surveyedAt || 0;
+    engine.history.surveyedAt = wall;
+    if (!hosts.length) {
+      saveHistory();
+      return false;
+    }
+    engine.surveying = true;
+    const checks = hosts.map(function (host) {
+      const r = { host, ok: false, status: 0, bytes: 0, ms: 0, timedOut: false, cut: false };
+      const ctl = typeof AbortController === "function" ? new AbortController() : null;
+      const t0 = nowMs();
+      const timer = setTimeout(function () {
+        r.timedOut = true;
+        try { if (ctl) { ctl.abort(); } } catch (_) {}
+      }, routing.RACE_TIMEOUT_MS);
+      return fetchRange(routing.urlFor(rep, host), 0, SURVEY_BYTES - 1, ctl, function (bytes) {
+        r.bytes = bytes;
+      }).then(function (res) {
+        r.status = res.status;
+        r.bytes = res.bytes;
+        r.ok = (res.status === 206 || res.status === 200) && res.bytes > 0;
+      }, function () {}).then(function () {
+        clearTimeout(timer);
+        r.ms = nowMs() - t0;
+        return r;
+      });
+    });
+    Promise.all(checks).then(function (results) {
+      const at = Date.now();
+      // Interrupted by leaving or hiding the page: keep what answered, drop
+      // the failures, and let the next page check again.
+      const trusted = failuresCount();
+      results.forEach(function (r) {
+        const outcome = routing.fetchOutcome(r);
+        if (outcome && (trusted || outcome === "ok" || outcome === "slow")) {
+          engine.history = routing.recordOutcome(engine.history, r.host, outcome, at);
+        }
+      });
+      if (!trusted) {
+        engine.history.surveyedAt = previousCheck;
+      }
+      engine.history.lastCheck = {
+        at,
+        interrupted: !trusted,
+        hosts: results.map(function (r) {
+          return { host: r.host, outcome: routing.fetchOutcome(r), status: r.status, ms: Math.round(r.ms) };
+        })
+      };
+      engine.surveying = false;
+      saveHistory();
+    });
+    return true;
   }
 
   // Errors within the window, or only those before a given time.
@@ -2528,6 +2801,7 @@
         const ctl = typeof AbortController === "function" ? new AbortController() : null;
         controllers.push(ctl);
         const timer = setTimeout(function () {
+          results[i].timedOut = true;
           try { if (ctl) { ctl.abort(); } } catch (_) {}
         }, routing.RACE_TIMEOUT_MS);
         fetchRange(c.url, start, end, ctl, function (bytes) {
@@ -2589,16 +2863,26 @@
       if (!r.settled) {
         return;
       }
-      if (r.ok || (r.cut && r.bytes >= 64 * 1024)) {
+      const outcome = routing.fetchOutcome(r);
+      if (!outcome) {
+        return;
+      }
+      const delivered = outcome === "ok" || outcome === "slow";
+      if (!delivered && !failuresCount()) {
+        return;
+      }
+      // A contender that ran out of time having delivered something is slow,
+      // not broken: its rate goes into history and sinks it from there.
+      if (delivered) {
         engine.history = routing.recordSample(engine.history, r.host, r.bytes * 8 / 1000 / Math.max(1, r.ms), wall);
         session.measured[r.host] = true;
         if (late && r.ok && session.active && r.host !== session.active && !session.fallback) {
           session.fallback = r.host;
         }
-      } else if (!r.cut) {
-        engine.history = routing.recordFailure(engine.history, r.host, wall);
+      } else {
         session.failed[r.host] = (session.failed[r.host] || 0) + 1;
       }
+      engine.history = routing.recordOutcome(engine.history, r.host, outcome, wall);
     });
     if (late) {
       saveHistory();
@@ -2625,8 +2909,14 @@
       verdict = routing.raceVerdict(challengers, baseRate, raceBytes);
     }
     const retryOn = verdict.retryOn || null;
+    // Losers rest for a minute so the next race tries someone else. The
+    // fastest contender lost to nobody, only to the margin a switch needs,
+    // and stays in: an overseas edge is slow on its first request for a file
+    // it hasn't cached and fast once it has, and resting it after that first
+    // request left a region with no other usable host racing mirrors that
+    // could never win.
     results.forEach(function (r) {
-      if (!r.incumbent && r.host !== verdict.switchTo && r.host !== retryOn) {
+      if (!r.incumbent && r.host !== verdict.switchTo && r.host !== retryOn && r.host !== verdict.winner) {
         session.lost[r.host] = wall;
       }
     });
@@ -2639,7 +2929,9 @@
       contenders: results.map(function (r) {
         return {
           host: r.host, ok: r.ok, ms: Math.round(r.ms), kb: Math.round(r.bytes / 1024),
-          status: r.status, incumbent: r.incumbent || undefined, cut: r.cut || undefined
+          status: r.status, incumbent: r.incumbent || undefined, cut: r.cut || undefined,
+          // Still running when another host had already won: no verdict on it.
+          unfinished: !r.settled || undefined
         };
       }),
       switchTo: verdict.switchTo,
@@ -2791,9 +3083,15 @@
     }
     if (!engine.stalling) {
       engine.stalling = true;
-      state.stalls += 1;
+      // A wait that began just after the viewer moved the playhead is the
+      // seek loading its new position, not playback running dry. It is
+      // counted apart, so the stall count says how often playback stopped.
+      const afterSeek = lastSeekAt !== null && waitingSince !== null &&
+        waitingSince >= lastSeekAt && waitingSince - lastSeekAt <= SEEK_WAIT_MS;
+      const key = afterSeek ? "seekStalls" : "stalls";
+      state[key] += 1;
       if (engine.current) {
-        engine.current.stalls += 1;
+        engine.current[key] += 1;
       }
     }
     renderStatus();
@@ -2807,10 +3105,18 @@
     if (document.hidden) {
       return;
     }
+    if (waitingSince === null) {
+      waitingSince = nowMs();
+    }
     stallTimer = setTimeout(handleStall, STALL_GRACE_MS);
   }
 
+  function onSeeking() {
+    lastSeekAt = nowMs();
+  }
+
   function onPlaying() {
+    waitingSince = null;
     if (stallTimer) {
       clearTimeout(stallTimer);
       stallTimer = null;
@@ -2860,6 +3166,7 @@
       return;
     }
     watchedVideo = video;
+    video.addEventListener("seeking", onSeeking, { passive: true });
     video.addEventListener("waiting", onWaiting, { passive: true });
     video.addEventListener("stalled", onWaiting, { passive: true });
     video.addEventListener("playing", onPlaying, { passive: true });
@@ -2905,6 +3212,7 @@
       activeHost: session.active,
       bufferS: round1(bufferAhead()),
       stalls: session.stalls,
+      seekStalls: session.seekStalls,
       hosts,
       issued,
       races: session.races.slice(),
@@ -2922,6 +3230,7 @@
       counters: {
         rewrites: state.rewriteCount,
         stalls: state.stalls,
+        seekStalls: state.seekStalls,
         switches: state.switches,
         races: state.races,
         p2pAvoided: Object.keys(state.p2pAvoided).length,
@@ -2933,7 +3242,36 @@
         noRetry: engine.synthetic.noRetry
       },
       session: engine.current ? sessionReport(engine.current) : null,
+      regionMemory: regionReport(),
       recentRewrites: state.rewrites.slice(-15)
+    };
+  }
+
+  // What this region has learned about each host: hosts only, no URL.
+  function regionReport() {
+    const wall = Date.now();
+    const history = engine.history || { hosts: {} };
+    const hosts = {};
+    Object.keys(history.hosts || {}).forEach(function (host) {
+      const rec = history.hosts[host] || {};
+      const until = routing.setAsideUntil(history, host);
+      hosts[host] = {
+        mbps: rec.n > 0 ? round1(rec.mbps) : null,
+        samples: round1(rec.n || 0),
+        setAsideUntil: until > wall ? new Date(until).toISOString() : null,
+        failStreak: rec.streak || 0,
+        lastFailure: rec.lastKind || null
+      };
+    });
+    const check = history.lastCheck;
+    return {
+      checkedAt: history.surveyedAt ? new Date(history.surveyedAt).toISOString() : null,
+      lastCheck: check && typeof check === "object" ? {
+        at: new Date(check.at).toISOString(),
+        interrupted: !!check.interrupted,
+        hosts: Array.isArray(check.hosts) ? check.hosts : []
+      } : null,
+      hosts
     };
   }
 
@@ -3549,6 +3887,9 @@
     document.addEventListener("fullscreenchange", refreshImmersive);
     document.addEventListener("webkitfullscreenchange", refreshImmersive);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    if (typeof root.addEventListener === "function") {
+      root.addEventListener("pagehide", function () { engine.leaving = true; });
+    }
     ensurePlayerObserver();
     setInterval(ensurePlayerObserver, 1500);
   }

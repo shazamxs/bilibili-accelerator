@@ -183,14 +183,14 @@ test("with Akamai as the server, the playurl's issued Akamai URL goes first", ()
   const rep = payload.data.dash.video[0];
   assert.equal(rep.baseUrl, AKAM_URL);
   assert.equal(rep.base_url, AKAM_URL);
-  assert.deepEqual(rep.backupUrl, [COSOV_URL], "the issued URL for the other host stays as the fallback");
-  assert.deepEqual(rep.backup_url, [COSOV_URL]);
+  assert.deepEqual(rep.backupUrl, [], "force mode: a failed request is retried on Akamai, as on any fixed server");
+  assert.deepEqual(rep.backup_url, []);
   assert.equal(state.changed, true, "the page only re-serves a payload marked changed");
   assert.equal(state.rewrites.length, 1, "one record per representation, not one per spelling");
   assert.equal(state.rewrites[0].reason, "akamai-promote");
 });
 
-test("a representation already based on Akamai, or with no Akamai URL, is left as issued", () => {
+test("a representation already based on Akamai keeps only Akamai in force mode; one with no Akamai URL is left as issued", () => {
   const state = { changed: false, rewrites: [] };
   const payload = { data: { dash: {
     video: [representation(AKAM_URL, [COSOV_URL])],
@@ -200,10 +200,10 @@ test("a representation already based on Akamai, or with no Akamai URL, is left a
   core.rewriteObject(payload, fixedAkamai, state);
 
   assert.equal(payload.data.dash.video[0].baseUrl, AKAM_URL);
-  assert.deepEqual(payload.data.dash.video[0].backupUrl, [COSOV_URL]);
+  assert.deepEqual(payload.data.dash.video[0].backupUrl, []);
+  assert.equal(state.changed, true);
   assert.equal(payload.data.dash.audio[0].baseUrl, COSOV_URL, "no Akamai URL: cosov as issued beats a 403");
-  assert.equal(state.changed, false);
-  assert.equal(state.rewrites.length, 0);
+  assert.equal(state.rewrites.length, 0, "nothing moved onto Akamai, so nothing to record");
 });
 
 test("a durl entry gets its issued Akamai URL first too", () => {
@@ -215,7 +215,7 @@ test("a durl entry gets its issued Akamai URL first too", () => {
   core.rewriteObject(payload, fixedAkamai, state);
 
   assert.equal(payload.data.durl[0].url, akamFlv);
-  assert.deepEqual(payload.data.durl[0].backup_url, [flv]);
+  assert.deepEqual(payload.data.durl[0].backup_url, []);
 });
 
 test("bad-only mode with Akamai as the server promotes it only over a PCDN base", () => {
@@ -230,6 +230,8 @@ test("bad-only mode with Akamai as the server promotes it only over a PCDN base"
   core.rewriteObject(payload, badOnly, state);
 
   assert.equal(payload.data.dash.video[0].baseUrl, AKAM_URL);
+  assert.equal(new URL(payload.data.dash.video[0].backupUrl[0]).hostname, core.DEFAULT_CONFIG.pcdnHost,
+    "bad-only keeps the fallback: the PCDN URL takes Akamai's place and goes to the default UPOS target");
   assert.equal(payload.data.dash.video[1].baseUrl, COSOV_URL, "bad-only leaves a healthy base alone");
   assert.deepEqual(payload.data.dash.video[1].backupUrl, [AKAM_URL]);
 });

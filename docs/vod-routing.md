@@ -196,9 +196,16 @@ Seeks, startup and `waiting` events are not triggers by themselves. Stalls are r
 
 ### Choosing the next host
 
-The challengers are the two best candidates by history that haven't failed twice in this session or lost a race in the last minute. The other issued host (`mirrorakam` or `mirrorcosov`) is always one of them until it has carried at least 128 KB in this session, since it is the player's own alternative and is sometimes the best. A host with no history counts as the lower median of the measured ones, so it never outranks a host already measured as good, and hosts that failed within the hour go last. One challenger in five is drawn at random from the rest, so history keeps learning.
+The challengers are the two best candidates by history that:
+- haven't failed twice in this session;
+- haven't lost a race in the last minute;
+- aren't set aside for the region (see [Hosts set aside per region](#hosts-set-aside-per-region)).
 
-Before any history exists every host ties, and ties go to mainland mirrors. Bilibili assigns one overseas edge per region, so the overseas mirrors it did not issue see little of that region's traffic and are cold, while a mainland mirror sits next to origin and holds every file. That is a statement about Bilibili's assignment, not about where the viewer is.
+A host resting after a lost race only fills a slot that nobody else can. Once the pool is set aside, the one or two hosts left may all be resting, and a race with no contenders leaves the video on a failing host. In an Auckland session, that host was Akamai: three races ran with no contenders. Meanwhile Ali, the only mainland mirror that could carry the video, sat out its rest; it later carried the video at 39 Mbps.
+
+The fastest contender in a race that changed nothing lost to nobody, only to the switch margin, so it doesn't rest. An overseas edge is slow on its first request for a file it hasn't cached and fast once it has. The other issued host (`mirrorakam` or `mirrorcosov`) is always one of them until it has carried at least 128 KB in this session, since it is the player's own alternative and is sometimes the best. A host with no history counts as the lower median of the measured ones, so it never outranks a host already measured as good, and hosts that failed within the hour go last. One challenger in five is drawn at random from the rest, so history keeps learning.
+
+Before any history exists every host ties. Ties go first to the hosts Bilibili issued, then to mainland mirrors. Bilibili assigns its overseas edges per region, so the ones it issued carry that region's traffic. The overseas mirrors it did not issue see little of it and are cold, while a mainland mirror sits next to origin and holds every file. That is a statement about Bilibili's assignment, not about where the viewer is.
 
 The winner becomes the active host if it delivered the race bytes in at most two-thirds of the time the current host needs for the same bytes at its present rate. Otherwise nothing changes and the result goes into history. The race runs on a fresh connection and understates a mainland mirror's warm speed, so it isn't asked to prove the new host keeps up; the new host's own traffic answers that afterwards. The host being left rests for a minute like any loser, and the rate it was delivering goes into history.
 
@@ -232,10 +239,61 @@ Per region (by time zone), in `localStorage` under `biliAccelerator.hosts.v1.`: 
 
 History only orders challengers. It never picks the active host without a race, and a host with no history still gets tried (see [Choosing](#choosing-the-next-host)).
 
+### Hosts set aside per region
+
+Which pool mirrors work at all depends on where the viewer is. From Auckland (December 2026):
+- `mirrorhwov` does not resolve.
+- `mirroraliov` answers a swapped `mirrorcosov` signature with 403.
+- The mainland mirrors often send nothing within the 4 s race timeout.
+- Akamai, which Bilibili issues there, is the fastest host.
+
+Before this change, every race on a new video tried those hosts again. A race that met Akamai while it was cold for the file also rested it for a minute, leaving only mirrors that could not win. One such video stalled five times without a switch, and reached Akamai only through the player's own failover.
+
+**Classification.** Each fetch the engine makes gets one outcome (`fetchOutcome`):
+
+| outcome | meaning | set aside for |
+| --- | --- | --- |
+| ok | delivered what was asked | — (clears any rest) |
+| slow | delivered at least 64 KB, but not all of it | — (clears any rest) |
+| refused | HTTP 4xx | a day |
+| unreachable | no response at all | three hours |
+| timeout | anything else that delivered next to nothing | three hours |
+
+Each further failure in a row doubles the rest, up to a week, and any delivery clears it.
+- A host that never answers is checked only weekly after a few days.
+- "No response at all" is also what a network change, or a request the browser cancelled, looks like, so a single such failure rests only three hours.
+
+**Failures while leaving or hidden don't count.** Leaving a page cancels every request in flight, and a hidden tab is throttled. A failure in either state says nothing about the host, so:
+- what answered is still recorded;
+- failures are dropped;
+- a check cut short this way isn't counted as the day's check, so the next visible page runs it again.
+
+In the first Auckland test, four mainland mirrors failed within 1.8 s of the check, with no response at all. In races they deliver late or time out at 4 s, so the failures were most likely the check being cut off as the viewer moved to the next video. All four were set aside for a day. Ali, which had answered before then, went on to carry the next video at 39 Mbps.
+
+**Races skip set-aside hosts,** except the hosts Bilibili issued for the video. The state lives in the region's history record, so each country, or each network, learns its own list.
+
+**Daily reachability check.** Races alone learn this only by spending a stall on it. So once a day per region, when all of these hold:
+- the selection is auto;
+- the tab is visible;
+- the video has played for 30 s;
+- at least 20 s is buffered;
+
+the engine fetches 64 KB of the current file from each pool mirror that is neither issued nor set aside, all at once. That is seven requests, under 0.5 MB in total. The check measures reach, not rate: 64 KB is mostly round trip, so no speed sample is kept, and races still decide between the hosts that answered.
+
+The report's `regionMemory` block lists, for each host:
+- its history rate and sample count;
+- when its rest ends;
+- its failure streak and the kind of its last failure.
+
+It also lists the outcomes of the last check, and whether it was interrupted. A race contender marked `unfinished` was still running when another host won. It counts as neither a success nor a failure.
+
 ### Settings
 
 - **Selection: auto** runs the engine above. `mode` has no effect in auto and its row (适用范围, was 何时) is hidden, the same treatment PR #35 gave the fixed-host picker. A saved `mode: "force"` stays in storage and applies again if the viewer picks fixed.
 - **Selection: fixed** is unchanged: bad-only replaces only PCDN with the fixed host, force sends everything to it, and there is no engine.
+  - **Akamai as the fixed server** (entered as a custom address) can't be reached by a host swap, because it refuses any other host's signature with 403. So the playurl's own Akamai URL goes first, and URLs signed for other hosts are never swapped onto it. PCDN and MCDN go to the default UPOS target instead.
+  - In force mode, the other hosts' URLs are dropped from the list, so a failed request is retried on Akamai, as with any other fixed server. Kept as a fallback, mirrorcosov was cold whenever Akamai faltered, and missed the player's first-byte deadline on all 4 retries it got in one Auckland session.
+  - A representation Bilibili issued no Akamai URL for plays from its issued URL.
 - **自动切换线路 / Auto-switch servers** (was 自动恢复 / Auto-recover) turns switching on and off. Off, auto keeps the PCDN handling and keeps measuring, but races only when the viewer presses 测试其他线路.
 - **改写 Akamai** applies to fixed selection only. In auto, the issued Akamai URL is a candidate like any other and is measured.
 - **还在卡？再加把劲** goes. It saved force mode for good after one stall and reloaded the page. In its place, 测试其他线路 starts one race and saves nothing (see [Decisions](#decisions)).

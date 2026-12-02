@@ -467,6 +467,47 @@ test("a hidden tab defers stall counting; returning re-checks it", () => {
     "an unresolved stall is counted once the tab is visible again");
 });
 
+test("a wait that begins right after a seek is counted as a seek, not a stall", () => {
+  const { sandbox, video } = loadPageWithVideo();
+  let t = 1000;
+  sandbox.performance.now = () => t;
+
+  video.dispatch("seeking");
+  t += 50;
+  video.dispatch("waiting");
+  sandbox.runTimeouts(2500);
+  let stats = sandbox.BiliAccelerator.getStats();
+  assert.equal(stats.seekStalls, 1, "the seek loading its new position");
+  assert.equal(stats.stalls, 0);
+
+  video.readyState = 4;
+  video.dispatch("playing");
+  video.readyState = 1;
+  t += 60000;
+  video.dispatch("waiting");
+  sandbox.runTimeouts(2500);
+  stats = sandbox.BiliAccelerator.getStats();
+  assert.equal(stats.stalls, 1, "a minute later, playback running dry is a stall");
+  assert.equal(stats.seekStalls, 1);
+});
+
+test("identical rewrites in a row are one report line with a count", () => {
+  const sandbox = loadPage();
+  const akam = "upos-hz-mirrorakam.akamaized.net";
+  sandbox.BiliAccelerator.setConfig({ selection: "fixed", mode: "force", pcdnHost: akam });
+  const rep = (id) => ({
+    id,
+    baseUrl: "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/1/2/3-1-" + id + ".m4s?os=cosovbv",
+    backupUrl: ["https://" + akam + "/upgcxcode/1/2/3-1-" + id + ".m4s?os=akam&hdnts=x"]
+  });
+  sandbox.JSON.parse(JSON.stringify({ data: { dash: { video: [rep(30080), rep(30064), rep(30032)] } } }));
+  const lines = sandbox.BiliAccelerator.getDiagnostics().recentRewrites;
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].reason, "akamai-promote");
+  assert.equal(lines[0].count, 3);
+  assert.equal(sandbox.BiliAccelerator.getStats().rewriteCount, 3, "the counter still counts each one");
+});
+
 test("returning to a tab that recovered on its own counts no stall", () => {
   // The re-check above must not fire on the brief dip a tab switch itself causes.
   const { sandbox, document, video } = loadPageWithVideo();
@@ -522,10 +563,12 @@ test("with Akamai as the fixed server, playurls lead with the issued Akamai URL 
   }));
   const v0 = parsed.data.dash.video[0];
   assert.equal(v0.baseUrl, akamUrl);
-  assert.deepEqual(Array.from(v0.backupUrl), [cosovUrl]);
+  assert.deepEqual(Array.from(v0.backupUrl), [],
+    "force mode retries on the fixed server; cold cosov missed the player's deadline every time it was the fallback");
   assert.equal(sandbox.BiliAccelerator.getDiagnostics().recentRewrites[0].reason, "akamai-promote");
 
-  // The player's failover to the cosov URL goes out as issued.
+  // A cosov URL the player still holds (a representation with no Akamai URL)
+  // goes out as issued, never host-swapped onto Akamai.
   const xhr = new sandbox.XMLHttpRequest();
   xhr.open("GET", cosovUrl);
   assert.equal(xhr._url, cosovUrl);
