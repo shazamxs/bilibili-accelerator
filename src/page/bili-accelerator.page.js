@@ -580,6 +580,10 @@
     const setRequestHeader = NativeXHR.prototype.setRequestHeader;
 
     NativeXHR.prototype.open = function patchedOpen(method, url) {
+      // Reopening ends whatever the object was doing, a split included.
+      if (this.__baSplit) {
+        this.__baSplit.detach();
+      }
       const urlStr = typeof url === "string"
         ? url
         : (url && typeof url.href === "string" ? url.href : "");
@@ -587,7 +591,13 @@
       if (config.enabled && urlStr && core.hasMediaSignal(urlStr)) {
         finalUrl = routeRequestUrl(urlStr);
       }
-      this.__baAccel = { url: urlStr, finalUrl: typeof finalUrl === "string" ? finalUrl : urlStr, range: null };
+      this.__baAccel = {
+        url: urlStr,
+        finalUrl: typeof finalUrl === "string" ? finalUrl : urlStr,
+        range: null,
+        method: String(method || "GET").toUpperCase(),
+        async: arguments.length < 3 || arguments[2] !== false
+      };
       return open.apply(this, [method, finalUrl].concat([].slice.call(arguments, 2)));
     };
 
@@ -613,6 +623,7 @@
 
       // Count downloaded bytes for media segments (free via loadend.loaded) and
       // time send→loadend as the transfer duration for the throughput window.
+      let req = null;
       if (config.enabled && isMedia) {
         const startTs = nowMs();
         xhr.addEventListener("loadend", function onLoadEnd(event) {
@@ -622,7 +633,6 @@
         });
         // The same request, as the routing engine sees it. Listeners only:
         // the player's own handlers are properties and stay untouched.
-        let req = null;
         try {
           req = beginRequest(xhr, meta);
         } catch (_) {
@@ -680,8 +690,443 @@
           }
         });
       }
+      if (req && splitFragment(xhr, meta, req, send, arguments)) {
+        return undefined;
+      }
       return send.apply(this, arguments);
     };
+  }
+
+  // ---- parallel fragments ---------------------------------------------------
+  //
+  // A request's speed is capped per request, not by the line or the route.
+  // Measured from Auckland at the evening peak in China, on ranges no cache
+  // held: one request for 8 MB ran at 22 Mbps from Akamai and 14-29 from
+  // mirrorali, while the two halves of the same 8 MB fetched at once ran at
+  // 43-47 and 38-54, each half keeping the single-request rate. So a large
+  // fragment goes out as two half-ranges to the URL the player's request was
+  // going to anyway, and the player gets one response, as if its own request
+  // had delivered it. Halves on two different hosts were slower: an even
+  // split waits for the slower half.
+  //
+  // The player's own request goes out instead if nothing has answered 206
+  // yet when a half fails. Once a half is delivering, one that breaks is
+  // fetched again from where it stopped; a second failure is a network
+  // error, which the player retries as it would its own.
+  const SPLIT_MIN_BYTES = 1024 * 1024;
+  const SPLIT_PARTS = 2;
+  const SPLIT_PROGRESS_MS = 50;
+  // The player asking again this soon for a fragment a split delivered, or a
+  // half refused where a whole request works, says splitting isn't working
+  // here. Twice, and the page stops splitting.
+  const SPLIT_SUSPECT_MS = 10000;
+  const SPLIT_SUSPECT_LIMIT = 2;
+  const SPLIT_RECENT = 8;
+
+  function canSplit(xhr, meta) {
+    if (!config.enabled || !config.parallelFetch || engine.split.disabled ||
+        typeof nativeFetch !== "function" || typeof AbortController !== "function" ||
+        typeof xhr.dispatchEvent !== "function") {
+      return false;
+    }
+    if (meta.method !== "GET" || meta.async === false || xhr.responseType !== "arraybuffer" || !isPlayerPage()) {
+      return false;
+    }
+    let path = "";
+    try {
+      path = new URL(meta.finalUrl || meta.url, root.location.href).pathname;
+    } catch (_) {
+      return false;
+    }
+    const range = routing.parseRange(meta.range);
+    return /\.m4s$/i.test(path) && !!range && range.length >= SPLIT_MIN_BYTES;
+  }
+
+  function noteSplitSuspect(reason) {
+    engine.split.suspect += 1;
+    if (engine.split.suspect >= SPLIT_SUSPECT_LIMIT && !engine.split.disabled) {
+      engine.split.disabled = reason;
+    }
+  }
+
+  function noteSplitRecent(entry) {
+    entry.at = new Date().toISOString();
+    engine.split.recent.push(entry);
+    if (engine.split.recent.length > SPLIT_RECENT) {
+      engine.split.recent.splice(0, engine.split.recent.length - SPLIT_RECENT);
+    }
+  }
+
+  // Takes the player's request over and returns true, or leaves it alone.
+  function splitFragment(xhr, meta, req, nativeSend, sendArgs) {
+    const slot = req.key + "|" + req.start;
+    const deliveredAt = engine.split.delivered[slot];
+    if (deliveredAt !== undefined) {
+      delete engine.split.delivered[slot];
+      if (nowMs() - deliveredAt < SPLIT_SUSPECT_MS) {
+        noteSplitSuspect("asked-again");
+        return false;
+      }
+    }
+    if (!canSplit(xhr, meta)) {
+      return false;
+    }
+    const url = meta.finalUrl || meta.url;
+    const range = routing.parseRange(meta.range);
+    const total = range.length;
+    const data = new Uint8Array(total);
+    const size = Math.ceil(total / SPLIT_PARTS);
+    const parts = [];
+    for (let from = 0; from < total; from += size) {
+      parts.push({
+        from, to: Math.min(total, from + size) - 1, got: 0, ctl: null,
+        startedAt: 0, firstByteAt: null, doneAt: null, answered: false, done: false, retried: false
+      });
+    }
+    // waiting: nothing answered yet · streaming: the player sees a response
+    // · closed: delivered, failed or aborted · native: handed back
+    const em = {
+      phase: "waiting", readyState: 1, status: 0, statusText: "", response: null, responseURL: "",
+      headers: null, loaded: 0, progressAt: -Infinity, progressTimer: null, timeoutTimer: null,
+      startedAt: nowMs()
+    };
+    const saved = {};
+
+    function shadow(name, desc) {
+      saved[name] = Object.getOwnPropertyDescriptor(xhr, name) || null;
+      Object.defineProperty(xhr, name, Object.assign({ configurable: true }, desc));
+    }
+    function restore() {
+      Object.keys(saved).forEach(function (name) {
+        try {
+          if (saved[name]) {
+            Object.defineProperty(xhr, name, saved[name]);
+          } else {
+            delete xhr[name];
+          }
+        } catch (_) {}
+      });
+      if (xhr.__baSplit === handle) {
+        xhr.__baSplit = null;
+      }
+    }
+    function clearTimers() {
+      if (em.progressTimer) {
+        clearTimeout(em.progressTimer);
+        em.progressTimer = null;
+      }
+      if (em.timeoutTimer) {
+        clearTimeout(em.timeoutTimer);
+        em.timeoutTimer = null;
+      }
+    }
+    function stopParts() {
+      parts.forEach(function (part) {
+        if (part.ctl) {
+          try { part.ctl.abort(); } catch (_) {}
+        }
+      });
+    }
+    function live() {
+      return em.phase === "waiting" || em.phase === "streaming";
+    }
+    function fire(type, loaded, failed) {
+      let event = null;
+      try {
+        event = type === "readystatechange"
+          ? new Event(type)
+          : new ProgressEvent(type, failed
+            ? { lengthComputable: false, loaded: 0, total: 0 }
+            : { lengthComputable: true, loaded: loaded, total: total });
+      } catch (_) {
+        event = null;
+      }
+      if (event) {
+        try { xhr.dispatchEvent(event); } catch (_) {}
+      }
+    }
+    // A request that ends without a response: error, abort or timeout.
+    function endWithout(type) {
+      em.phase = "closed";
+      clearTimers();
+      stopParts();
+      em.status = 0;
+      em.response = null;
+      em.readyState = 4;
+      fire("readystatechange");
+      fire(type, 0, true);
+      fire("loadend", 0, true);
+    }
+    function progress(force) {
+      if (em.phase !== "streaming") {
+        return;
+      }
+      const now = nowMs();
+      if (!force && now - em.progressAt < SPLIT_PROGRESS_MS) {
+        if (!em.progressTimer) {
+          em.progressTimer = setTimeout(function () {
+            em.progressTimer = null;
+            progress(true);
+          }, SPLIT_PROGRESS_MS);
+        }
+        return;
+      }
+      if (em.progressTimer) {
+        clearTimeout(em.progressTimer);
+        em.progressTimer = null;
+      }
+      em.progressAt = now;
+      fire("progress", em.loaded);
+      em.readyState = 3;
+      fire("readystatechange");
+    }
+    function respond(response) {
+      em.phase = "streaming";
+      em.headers = response.headers;
+      em.responseURL = response.url || url;
+      em.statusText = response.statusText || "";
+      em.status = 206;
+      em.readyState = 2;
+      fire("readystatechange");
+      if (em.loaded > 0) {
+        progress(true);
+      }
+    }
+    function finish() {
+      if (em.phase !== "streaming" || !parts.every(function (p) { return p.done; })) {
+        return;
+      }
+      em.phase = "closed";
+      clearTimers();
+      em.response = data.buffer;
+      fire("progress", total);
+      em.readyState = 4;
+      fire("readystatechange");
+      fire("load", total);
+      fire("loadend", total);
+      const now = nowMs();
+      engine.split.fragments += 1;
+      engine.split.delivered[slot] = now;
+      Object.keys(engine.split.delivered).forEach(function (key) {
+        if (now - engine.split.delivered[key] >= SPLIT_SUSPECT_MS) {
+          delete engine.split.delivered[key];
+        }
+      });
+      noteSplitRecent({
+        host: hostOfUrl(url),
+        kb: Math.round(total / 1024),
+        mbps: round1(total * 8 / Math.max(1, now - em.startedAt) / 1000),
+        parts: parts.map(function (p) {
+          return {
+            mbps: round1((p.to - p.from + 1) * 8 / Math.max(1, p.doneAt - p.startedAt) / 1000),
+            firstByteMs: p.firstByteAt ? Math.round(p.firstByteAt - p.startedAt) : null,
+            retried: p.retried || undefined
+          };
+        })
+      });
+    }
+    // Before anything answered, the player's own request goes out instead,
+    // as if nothing had happened. A refusal it then gets past was ours.
+    function handBack(reason, refused) {
+      em.phase = "native";
+      clearTimers();
+      stopParts();
+      restore();
+      engine.split.fellBack += 1;
+      noteSplitRecent({ host: hostOfUrl(url), handedBack: reason });
+      if (refused) {
+        xhr.addEventListener("loadend", function onWholeEnd() {
+          xhr.removeEventListener("loadend", onWholeEnd);
+          if (xhr.status === 206 || xhr.status === 200) {
+            noteSplitSuspect("half-refused");
+          }
+        });
+      }
+      try { nativeSend.apply(xhr, sendArgs); } catch (_) {}
+    }
+    function partFailed(part, reason, refused) {
+      if (!live()) {
+        return;
+      }
+      if (part.ctl) {
+        try { part.ctl.abort(); } catch (_) {}
+      }
+      if (em.phase === "waiting") {
+        handBack(reason, refused);
+        return;
+      }
+      if (!part.retried) {
+        part.retried = true;
+        engine.split.retries += 1;
+        fetchPart(part);
+        return;
+      }
+      // The other half answered 206 from the same URL.
+      if (refused) {
+        noteSplitSuspect("half-refused");
+      }
+      engine.split.failed += 1;
+      noteSplitRecent({ host: hostOfUrl(url), failed: reason });
+      endWithout("error");
+    }
+    function fetchPart(part) {
+      const ctl = new AbortController();
+      part.ctl = ctl;
+      if (!part.startedAt) {
+        part.startedAt = nowMs();
+      }
+      const start = range.start + part.from + part.got;
+      const end = range.start + part.to;
+      nativeFetch.call(root, url, {
+        method: "GET",
+        mode: "cors",
+        credentials: xhr.withCredentials ? "include" : "same-origin",
+        headers: { Range: "bytes=" + start + "-" + end },
+        signal: ctl.signal
+      }).then(function (response) {
+        if (!live()) {
+          try { ctl.abort(); } catch (_) {}
+          return null;
+        }
+        const length = Number(response.headers && response.headers.get("content-length"));
+        if (response.status !== 206 || (length > 0 && length !== end - start + 1) ||
+            !response.body || typeof response.body.getReader !== "function") {
+          partFailed(part, "status " + response.status, true);
+          return null;
+        }
+        part.answered = true;
+        if (em.phase === "waiting") {
+          respond(response);
+        }
+        const reader = response.body.getReader();
+        function pump() {
+          return reader.read().then(function (chunk) {
+            if (!live()) {
+              try { reader.cancel(); } catch (_) {}
+              return null;
+            }
+            if (chunk.done) {
+              if (part.from + part.got !== part.to + 1) {
+                partFailed(part, "short", false);
+                return null;
+              }
+              part.done = true;
+              part.doneAt = nowMs();
+              finish();
+              return null;
+            }
+            const bytes = chunk.value;
+            if (bytes && bytes.length) {
+              if (part.from + part.got + bytes.length > part.to + 1) {
+                try { reader.cancel(); } catch (_) {}
+                partFailed(part, "long", true);
+                return null;
+              }
+              data.set(bytes, part.from + part.got);
+              part.got += bytes.length;
+              if (!part.firstByteAt) {
+                part.firstByteAt = nowMs();
+              }
+              em.loaded += bytes.length;
+              progress(false);
+            }
+            return pump();
+          });
+        }
+        return pump();
+      }).then(null, function (error) {
+        partFailed(part, String((error && error.name) || "network"), false);
+      });
+    }
+    function abort() {
+      if (em.phase === "closed") {
+        // A finished request reset by abort(): no events.
+        em.readyState = 0;
+        em.status = 0;
+        em.response = null;
+        return;
+      }
+      if (!live()) {
+        return;
+      }
+      endWithout("abort");
+      em.readyState = 0;
+    }
+    function getResponseHeader(name) {
+      if (!em.headers || em.readyState < 2 || em.status === 0) {
+        return null;
+      }
+      const key = String(name || "").toLowerCase();
+      if (key === "content-length") {
+        return String(total);
+      }
+      if (key === "content-range") {
+        const value = em.headers.get("content-range");
+        const size = /\/(\d+|\*)\s*$/.exec(value || "");
+        return value ? "bytes " + range.start + "-" + range.end + "/" + (size ? size[1] : "*") : null;
+      }
+      return em.headers.get(key);
+    }
+    function getAllResponseHeaders() {
+      if (!em.headers || em.readyState < 2 || em.status === 0) {
+        return "";
+      }
+      const lines = [];
+      try {
+        em.headers.forEach(function (value, name) {
+          const key = String(name).toLowerCase();
+          if (key !== "content-length" && key !== "content-range") {
+            lines.push(key + ": " + value);
+          }
+        });
+      } catch (_) {}
+      lines.push("content-length: " + total);
+      const contentRange = getResponseHeader("content-range");
+      if (contentRange) {
+        lines.push("content-range: " + contentRange);
+      }
+      return lines.join("\r\n") + "\r\n";
+    }
+    const handle = {
+      // open() again: the request ends without events.
+      detach: function () {
+        if (live()) {
+          em.phase = "closed";
+        }
+        clearTimers();
+        stopParts();
+        restore();
+      }
+    };
+
+    try {
+      shadow("readyState", { get: function () { return em.readyState; } });
+      shadow("status", { get: function () { return em.status; } });
+      shadow("statusText", { get: function () { return em.statusText; } });
+      shadow("response", { get: function () { return em.readyState === 4 ? em.response : null; } });
+      shadow("responseURL", { get: function () { return em.responseURL; } });
+      shadow("abort", { writable: true, value: abort });
+      shadow("getResponseHeader", { writable: true, value: getResponseHeader });
+      shadow("getAllResponseHeaders", { writable: true, value: getAllResponseHeaders });
+    } catch (_) {
+      restore();
+      return false;
+    }
+    xhr.__baSplit = handle;
+    const timeoutMs = Number(xhr.timeout) || 0;
+    if (timeoutMs > 0) {
+      em.timeoutTimer = setTimeout(function () {
+        em.timeoutTimer = null;
+        if (live()) {
+          endWithout("timeout");
+        }
+      }, timeoutMs);
+    }
+    // A real send() fires loadstart before it returns. If the request is
+    // handed back, the player's own send() fires a second one.
+    fire("loadstart", 0);
+    parts.forEach(fetchPart);
+    return true;
   }
 
   function patchGlobalPlayInfo(name) {
@@ -771,7 +1216,14 @@
     timer: null,
     rendered: "",
     surveying: false,
-    leaving: false              // the page is being unloaded
+    leaving: false,             // the page is being unloaded
+    // Fragments fetched as two halves (see "parallel fragments").
+    split: {
+      fragments: 0, fellBack: 0, retries: 0, failed: 0, suspect: 0,
+      disabled: null,           // why splitting stopped on this page, if it did
+      delivered: {},            // "file|start" -> when a split delivered it
+      recent: []
+    }
   };
 
   // Whether a failed fetch says anything about the host. Leaving the page
@@ -1783,6 +2235,16 @@
         noRetry: engine.synthetic.noRetry
       },
       session: engine.current ? sessionReport(engine.current) : null,
+      parallel: {
+        enabled: !!config.parallelFetch,
+        stoppedBecause: engine.split.disabled,
+        fragments: engine.split.fragments,
+        handedBack: engine.split.fellBack,
+        halfRetries: engine.split.retries,
+        failed: engine.split.failed,
+        suspect: engine.split.suspect,
+        recent: engine.split.recent.slice()
+      },
       regionMemory: regionReport(),
       recentRewrites: state.rewrites.slice(-15)
     };
@@ -2489,6 +2951,7 @@
       mcdnAll: "Proxy all MCDN", mcdnV1: "Proxy /v1 only", mcdnReplace: "Replace host",
       portTitle: "Catch hidden PCDN", portNote: "Treat odd ports as slow (recommended)",
       stallTitle: "Auto-switch servers", stallNote: "Switch when a server can't keep up",
+      splitTitle: "Parallel download", splitNote: "Fetch each chunk in two parts at once",
       akamaiTitle: "Rewrite Akamai", akamaiNote: "Only if Akamai is slow on your network",
       p2pTitle: "Stop bandwidth sharing", p2pNote: "Block Bilibili's P2P upload (reload to apply)",
       diag: "Copy report", diagCopied: "Copied ✓", diagConsole: "See console",
@@ -2545,6 +3008,7 @@
       mcdnAll: "代理所有 MCDN", mcdnV1: "仅代理 /v1", mcdnReplace: "替换域名",
       portTitle: "抓取隐藏 PCDN", portNote: "把奇怪端口的服务器当作慢节点（推荐）",
       stallTitle: "自动切换线路", stallNote: "线路速度不足时，自动切换到更快的线路",
+      splitTitle: "分段并行下载", splitNote: "每个分片分两段同时下载，海外更快",
       akamaiTitle: "改写 Akamai", akamaiNote: "仅当 Akamai 在你的网络上很慢时使用",
       p2pTitle: "停止带宽共享", p2pNote: "阻止 B 站的 P2P 上传（刷新后生效）",
       diag: "复制诊断报告", diagCopied: "已复制 ✓", diagConsole: "见控制台",
@@ -3246,6 +3710,11 @@
         saveConfig(Object.assign({}, config, { stallRecovery: checked }));
       });
 
+    const splitRow = createSwitchRow("splitTitle", "splitNote",
+      config.parallelFetch, function (checked) {
+        saveConfig(Object.assign({}, config, { parallelFetch: checked }));
+      });
+
     const p2pRow = createSwitchRow("p2pTitle", "p2pNote",
       config.p2pGuard, function (checked) {
         saveConfig(Object.assign({}, config, { p2pGuard: checked }));
@@ -3287,6 +3756,7 @@
     adv.appendChild(createField("fMcdn", mcdn));
     adv.appendChild(portRow);
     adv.appendChild(stallRow);
+    adv.appendChild(splitRow);
     adv.appendChild(akamaiRow);
     adv.appendChild(p2pRow);
     adv.appendChild(actions);

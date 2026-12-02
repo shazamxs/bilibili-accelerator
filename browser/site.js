@@ -57,7 +57,17 @@ function isCdnHost(hostname) {
   return hostname.endsWith(".bilivideo.com") || hostname.endsWith(".akamaized.net");
 }
 
-function answer(route, site) {
+// Byte i of every media file is i % 251, so a reassembled body can be checked.
+const FILE_BYTES = 8 * 1024 * 1024;
+function fileSlice(first, last) {
+  const body = Buffer.alloc(last - first + 1);
+  for (let i = 0; i < body.length; i += 1) {
+    body[i] = (first + i) % 251;
+  }
+  return body;
+}
+
+async function answer(route, site) {
   const request = route.request();
   const url = new URL(request.url());
   const cors = { "access-control-allow-origin": "*" };
@@ -76,12 +86,19 @@ function answer(route, site) {
       });
     }
     site.segments.push(request.url());
+    const range = /bytes=(\d+)-(\d+)/.exec(request.headers().range || "");
+    const first = range ? Number(range[1]) : 0;
+    const last = range ? Number(range[2]) : SEGMENT_BYTES - 1;
+    site.ranges.push(first + "-" + last);
+    if (site.delayMs) {
+      await new Promise((resolve) => setTimeout(resolve, site.delayMs));
+    }
     return route.fulfill({
       status: 206,
       contentType: "video/mp4",
-      headers: Object.assign({ "content-range": "bytes 0-" + (SEGMENT_BYTES - 1) + "/4194304" }, cors),
-      body: Buffer.alloc(SEGMENT_BYTES)
-    });
+      headers: Object.assign({ "content-range": "bytes " + first + "-" + last + "/" + FILE_BYTES }, cors),
+      body: fileSlice(first, last)
+    }).catch(() => {});
   }
   site.stray.push(request.method() + " " + request.url());
   return route.abort();
@@ -92,7 +109,9 @@ function answer(route, site) {
 // fixture, whatever else it checked.
 const test = base.extend({
   site: [async ({ context, page }, use) => {
-    const site = { segments: [], stray: [], errors: [] };
+    // ranges: the byte range of each media request. delayMs: hold each
+    // media response this long.
+    const site = { segments: [], ranges: [], stray: [], errors: [], delayMs: 0 };
     await context.addInitScript({ path: USERSCRIPT });
     await context.route("**/*", (route) => answer(route, site));
     page.on("pageerror", (error) => site.errors.push(String(error)));

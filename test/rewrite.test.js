@@ -259,3 +259,9 @@ test("mode off leaves an Akamai server's payload alone", () => {
   assert.equal(payload.data.dash.video[0].baseUrl, COSOV_URL);
   assert.equal(state.changed, false);
 });
+
+test("parallel download is on by default, and a saved choice to turn it off is kept", () => {
+  assert.equal(core.DEFAULT_CONFIG.parallelFetch, true);
+  assert.equal(core.normalizeConfig({}).parallelFetch, true, "older saved configs gain it");
+  assert.equal(core.normalizeConfig({ parallelFetch: false, schemaVersion: 4 }).parallelFetch, false);
+});

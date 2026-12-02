@@ -287,6 +287,44 @@ The report's `regionMemory` block lists, for each host:
 
 It also lists the outcomes of the last check, and whether it was interrupted. A race contender marked `unfinished` was still running when another host won. It counts as neither a success nor a failure.
 
+### Parallel fragments
+
+Choosing a host can't help when no host is fast enough. One Auckland session needed 20.1 Mbps for 4K at the evening peak in China, on a video no edge had cached. Ali averaged 26.9 Mbps with fragments down to 10 Mbps, cold Akamai ran at 19.3, and cosov hung. Seven stalls and three switches later, the video was still buffering.
+
+A console test on fresh ranges of another video, at 21:35 Beijing time, showed that the cap is per request:
+
+| how 8 MB was fetched | Mbps, two rounds |
+| --- | --- |
+| Akamai, one request | 21.2, 23.7 |
+| Akamai, two halves at once | 43.2, 46.6 |
+| Ali, one request | 13.6, 28.8 |
+| Ali, two halves at once | 54.2, 37.8 |
+| cosov, one request | 11.7, 10.9 |
+| Ali + Akamai, a half each | 39.7, 38.0 |
+| cosov + Akamai, a half each | 16.6, 22.7 |
+
+Each half kept the rate of a single request, so it isn't the viewer's line or China's exit that sets the cap. Splitting across two hosts was slower whenever one of them was: an even split waits for the slower half.
+
+So a video or audio fragment of 1 MB or more goes out as two half-ranges, fetched at once from the URL the player's request was going to (after routing), and the player gets one response:
+- **When.** The player's request must be an asynchronous GET for an `.m4s` byte range with `responseType` `arraybuffer`, on a player page, with the setting on. Anything else, or a fragment under 1 MB, goes out untouched.
+- **What the player sees.** The XHR object is the player's own. Its `readyState`, `status`, `response`, `responseURL` and response headers are shadowed on the instance, and its events are dispatched on it, so handler properties and listeners both run. Nothing changes until a half answers 206. Then it reads as a 206 response: `loadstart`, progress at most every 50 ms with the bytes of both halves, `load` and `loadend` with the whole fragment. `content-length` is the fragment's.
+- **Abort and timeout.** The player's `abort()` cancels both halves and ends the request as an abort. Its `timeout` still applies, counted from `send()`.
+- **Handing back.** If a half fails before anything has answered 206, both are cancelled, the shadows are removed, and the player's own request is sent as it would have been.
+- **A half that breaks.** Once bytes are flowing, a half that breaks is fetched again from the byte where it stopped, once. A second failure ends the request as a network error, which the player retries as it would its own, and which counts against the host like any failed request.
+- **Stopping.** Splitting stops for the page after two signs that it is the problem:
+  - a half was refused where the whole request then worked;
+  - the player asked again, within 10 s, for a fragment a split had delivered.
+
+The engine sees one request per fragment, as before. Its rate is that of both halves, so the stuck and shortfall triggers fire only when the split can't keep up either.
+
+The report's `parallel` block counts:
+- fragments split;
+- requests handed back;
+- halves fetched again;
+- requests that failed.
+
+It also says why splitting stopped, if it did, and lists the last eight split fragments: host, size, overall rate, and each half's rate and first-byte time.
+
 ### Settings
 
 - **Selection: auto** runs the engine above. `mode` has no effect in auto and its row (适用范围, was 何时) is hidden, the same treatment PR #35 gave the fixed-host picker. A saved `mode: "force"` stays in storage and applies again if the viewer picks fixed.
@@ -295,6 +333,7 @@ It also lists the outcomes of the last check, and whether it was interrupted. A 
   - In force mode, the other hosts' URLs are dropped from the list, so a failed request is retried on Akamai, as with any other fixed server. Kept as a fallback, mirrorcosov was cold whenever Akamai faltered, and missed the player's first-byte deadline on all 4 retries it got in one Auckland session.
   - A representation Bilibili issued no Akamai URL for plays from its issued URL.
 - **自动切换线路 / Auto-switch servers** (was 自动恢复 / Auto-recover) turns switching on and off. Off, auto keeps the PCDN handling and keeps measuring, but races only when the viewer presses 测试其他线路.
+- **分段并行下载 / Parallel download** (on by default) fetches large fragments as two halves (see [Parallel fragments](#parallel-fragments)). It applies to fixed and auto selection alike.
 - **改写 Akamai** applies to fixed selection only. In auto, the issued Akamai URL is a candidate like any other and is measured.
 - **还在卡？再加把劲** goes. It saved force mode for good after one stall and reloaded the page. In its place, 测试其他线路 starts one race and saves nothing (see [Decisions](#decisions)).
 
@@ -339,9 +378,12 @@ Hosts are named by region and cloud, not by hostname, and the host Bilibili assi
 | signed URLs expire | the player fetches a new playurl, and the session table is rebuilt from it |
 | every path is congested | the race finds nothing clearly faster, and nothing changes |
 | background tab | no races or switches while hidden; samples that overlap a hidden period are dropped |
+| the player rejects a split response | it asks for the fragment again; the repeat goes out whole, and after two such repeats splitting stops for the page |
+| a CDN refuses concurrent ranges | the half that is refused hands the request back to the player before it sees anything; after two such refusals splitting stops |
 
 ## Not doing
 
+- **Splitting a fragment across two hosts.** An even split waits for the slower host, and the test above found that slower than one request to the faster host. Two halves on the same host were faster than any pairing.
 - **Racing every fragment on two hosts.** It would follow the fastest host fragment by fragment, and double both the viewer's traffic and Bilibili's origin pulls.
 - **Reordering `backupUrl` instead of routing.** The player only moves on errors and timeouts, so a better order doesn't help with a slow host.
 - **A standing preference for either tier.** In the tables above each tier wins, depending on the video and the hour.

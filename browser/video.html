@@ -39,6 +39,43 @@ window.fixture = {
       xhr.onerror = function () { reject(new Error("segment request failed")); };
       xhr.send();
     });
+  },
+
+  // A larger fragment, and what the loader saw of it: its events in order,
+  // progress, status, and whether every byte is the file's (byte i is i % 251).
+  loadRange: function (url, first, last, abortAfterMs) {
+    return new Promise(function (resolve) {
+      const xhr = new XMLHttpRequest();
+      const seen = { events: [], progress: [] };
+      xhr.open("GET", url);
+      xhr.responseType = "arraybuffer";
+      xhr.setRequestHeader("Range", "bytes=" + first + "-" + last);
+      xhr.onprogress = function (event) { seen.progress.push(event.loaded); };
+      ["loadstart", "load", "error", "abort", "timeout"].forEach(function (type) {
+        xhr["on" + type] = function () { seen.events.push(type); };
+      });
+      xhr.onloadend = function () {
+        seen.events.push("loadend");
+        const body = xhr.response ? new Uint8Array(xhr.response) : null;
+        let right = !!body && body.length === last - first + 1;
+        for (let i = 0; right && i < body.length; i += 1) {
+          right = body[i] === (first + i) % 251;
+        }
+        resolve({
+          events: seen.events,
+          progress: seen.progress,
+          status: xhr.status,
+          readyState: xhr.readyState,
+          length: body ? body.length : 0,
+          bytesRight: right,
+          contentLength: xhr.getResponseHeader("content-length")
+        });
+      };
+      xhr.send();
+      if (abortAfterMs) {
+        setTimeout(function () { xhr.abort(); }, abortAfterMs);
+      }
+    });
   }
 };
 </script>

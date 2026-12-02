@@ -80,6 +80,7 @@
     rewriteAkamai: false,
     portHeuristic: true,                           // non-default port ⇒ PCDN
     stallRecovery: true,                           // auto mode: switch servers on evidence
+    parallelFetch: true,                           // fetch a large fragment as two halves at once
     p2pGuard: false,                               // opt-in WebRTC/PCDN neutralizer
     maxDepth: 20,
     schemaVersion: SCHEMA_VERSION

@@ -57,6 +57,41 @@ test("a fragment the player downloads shows up in the panel", async ({ page, sit
   await expect(page.locator("#ba-spd-canvas")).toBeVisible();
 });
 
+// The split replaces the player's request with two fetches and dresses the
+// player's own XHR object up as their result. What a real XHR allows on an
+// instance (shadowed readyState, status and response; dispatched events
+// reaching on* handlers) is the browser's to decide, so it is checked here.
+test("a large fragment arrives as two halves and reads as one response", async ({ page, site }) => {
+  const first = 1000000;
+  const last = first + 2 * 1024 * 1024 - 1;
+  const seen = await page.evaluate(([url, a, b]) => window.fixture.loadRange(url, a, b),
+    [ISSUED_VIDEO, first, last]);
+  expect(seen.status).toBe(206);
+  expect(seen.readyState).toBe(4);
+  expect(seen.length).toBe(last - first + 1);
+  expect(seen.bytesRight, "every byte in place").toBe(true);
+  expect(seen.contentLength).toBe(String(last - first + 1));
+  expect(seen.events).toEqual(["loadstart", "load", "loadend"]);
+  expect(seen.progress[seen.progress.length - 1]).toBe(last - first + 1);
+  expect(site.ranges.slice().sort()).toEqual(["1000000-2048575", "2048576-3097151"]);
+  const parallel = await page.evaluate(() => window.BiliAccelerator.getDiagnostics().parallel);
+  expect(parallel.fragments).toBe(1);
+});
+
+test("aborting a split fragment ends it as an abort, with nothing after", async ({ page, site }) => {
+  site.delayMs = 1500;
+  const seen = await page.evaluate(([url]) => window.fixture.loadRange(url, 0, 2 * 1024 * 1024 - 1, 200),
+    [ISSUED_VIDEO]);
+  expect(seen.events).toEqual(["loadstart", "abort", "loadend"]);
+  expect(seen.status).toBe(0);
+  expect(seen.length).toBe(0);
+  expect(site.ranges.length).toBe(2);
+  // Nothing fires once the held responses arrive.
+  await page.waitForTimeout(1800);
+  const later = await page.evaluate(() => window.BiliAccelerator.getDiagnostics().parallel);
+  expect(later.fragments).toBe(0);
+});
+
 test("a request for a PCDN node leaves the browser for the rewritten URL", async ({ page, site }) => {
   const rewritten = await page.evaluate((url) => window.BiliAccelerator.rewriteUrl(url), PCDN_VIDEO);
   expect(new URL(rewritten).host).not.toBe(PCDN);

@@ -57,6 +57,17 @@ function loadEngine(opts) {
     setRequestHeader(k, v) { this.headers[String(k).toLowerCase()] = v; }
     send() { this.sentAt = now; }
     addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+    removeEventListener(type, fn) {
+      const list = this.listeners[type] || [];
+      const i = list.indexOf(fn);
+      if (i !== -1) list.splice(i, 1);
+    }
+    dispatchEvent(ev) {
+      (this.listeners[ev.type] || []).slice().forEach((fn) => fn.call(this, ev));
+      const handler = this["on" + ev.type];
+      if (typeof handler === "function") handler.call(this, ev);
+      return true;
+    }
     getResponseHeader() { return "video/mp4"; }
     emit(type, loaded) {
       const ev = { type, loaded: loaded || 0 };
@@ -79,13 +90,23 @@ function loadEngine(opts) {
 
   const fetches = [];
   const race = o.race || {};
+  // race[host] is a spec, or a function of the call returning one:
+  //   ms        when the response arrives
+  //   status    its status (the body is the range for 206, 200 bytes otherwise)
+  //   fail      reject with no response at all
+  //   chunks    deliver the body in this many reads...
+  //   chunkMs   ...each this long after the last
+  //   breakAfter  the body read fails once this many bytes are delivered
+  // Byte i of the file is (i % 251), so a reassembled response can be checked.
   function fakeFetch(url, init) {
     const host = new URL(url).host;
-    const spec = race[host] || { ms: 3500, status: 206 };
     const range = /bytes=(\d+)-(\d+)/.exec((init && init.headers && init.headers.Range) || "");
-    const bytes = range ? Number(range[2]) - Number(range[1]) + 1 : 0;
-    const call = { url, host, init, aborted: false };
+    const first = range ? Number(range[1]) : 0;
+    const bytes = range ? Number(range[2]) - first + 1 : 0;
+    const call = { url, host, init, aborted: false, range: range ? range[1] + "-" + range[2] : null };
     fetches.push(call);
+    const entry = race[host];
+    const spec = (typeof entry === "function" ? entry(call) : entry) || { ms: 3500, status: 206 };
     return new Promise((resolve, reject) => {
       const id = setTimeoutF(() => {
         if (spec.fail) {
@@ -93,13 +114,37 @@ function loadEngine(opts) {
           reject(new TypeError("Failed to fetch"));
           return;
         }
-        let sent = false;
+        const size = spec.status === 206 ? bytes : 200;
+        const per = Math.ceil(size / (spec.chunks || 1));
+        let sent = 0;
         resolve({
           status: spec.status,
-          headers: { get: () => "video/mp4" },
+          statusText: "",
+          url,
+          headers: {
+            get: (name) => {
+              const key = String(name).toLowerCase();
+              return key === "content-type" ? "video/mp4" : key === "content-length" ? String(size) : null;
+            },
+            forEach: (fn) => { fn("video/mp4", "content-type"); fn(String(size), "content-length"); }
+          },
           body: {
             getReader: () => ({
-              read: () => Promise.resolve(sent ? { done: true } : (sent = true, { done: false, value: new Uint8Array(spec.status === 206 ? bytes : 200) })),
+              read: () => {
+                if (spec.breakAfter != null && sent >= spec.breakAfter) {
+                  return Promise.reject(new TypeError("network error"));
+                }
+                if (sent >= size) {
+                  return Promise.resolve({ done: true });
+                }
+                const limit = spec.breakAfter != null ? spec.breakAfter - sent : Infinity;
+                const n = Math.min(per, size - sent, limit);
+                const value = new Uint8Array(n);
+                for (let i = 0; i < n; i += 1) value[i] = (first + sent + i) % 251;
+                sent += n;
+                const out = { done: false, value };
+                return spec.chunkMs ? new Promise((r) => setTimeoutF(() => r(out), spec.chunkMs)) : Promise.resolve(out);
+              },
               cancel() {}
             })
           }
@@ -146,12 +191,16 @@ function loadEngine(opts) {
     querySelector: (sel) => (sel === "video" ? video : null),
     createElement: () => ({})
   };
+  class FakeEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
   // Exploration draws a random challenger one time in five; keep tests exact.
   const math = Object.create(Math);
   math.random = () => 0.99;
   const sandbox = {
     JSON: { parse: JSON.parse, stringify: JSON.stringify },
     URL, Date, WeakSet, Map, Headers, Response, Request, Promise, Intl, Uint8Array, AbortController,
+    Event: FakeEvent, ProgressEvent: FakeEvent,
     Math: math,
     performance: { now: () => now },
     XMLHttpRequest: FakeXHR,
@@ -170,8 +219,16 @@ function loadEngine(opts) {
   sandbox.window = sandbox;
   sandbox.addEventListener = () => {};
   vm.runInNewContext(src, sandbox);
-  if (o.config) {
-    sandbox.BiliAccelerator.setConfig(o.config);
+  // Parallel download takes over the player's request; the engine tests drive
+  // that request by hand, so it is off unless a test asks for it.
+  const initial = Object.assign(o.parallel ? {} : { parallelFetch: false }, o.config || {});
+  if (Object.keys(initial).length) {
+    const saved = store.has("biliAccelerator.config.v2");
+    sandbox.BiliAccelerator.setConfig(initial);
+    // Tests check what the page itself saves; this one was the harness.
+    if (!o.config && !saved) {
+      store.delete("biliAccelerator.config.v2");
+    }
   }
 
   async function flush() {
@@ -731,4 +788,179 @@ test("no reachability check with a thin buffer, in a hidden tab, or under fixed 
   fixed.video.ahead = 60;
   await fixed.advance(40000);
   assert.equal(fixed.fetches.length, 0, "fixed selection");
+});
+
+// ---- parallel fragments ------------------------------------------------------
+
+const SPLIT_RANGE = "5000000-6499999";
+const halves = ["5000000-5749999", "5750000-6499999"];
+const fileByte = (offset) => offset % 251;
+
+test("a large fragment is fetched as two halves at once and handed to the player as one response", async () => {
+  const env = loadEngine({ parallel: true, race: { [COSOV]: { ms: 120, status: 206, chunks: 3, chunkMs: 60 } } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  const progress = [];
+  x.onprogress = (e) => progress.push(e.loaded);
+  assert.equal(x.sentAt, undefined, "the player's own request never goes out");
+  assert.deepEqual(env.fetches.map((f) => f.range), halves);
+  env.fetches.forEach((f) => assert.equal(f.host, COSOV, "both halves go where the request was going"));
+  assert.equal(x.readyState, 1);
+  assert.equal(x.response, null);
+
+  await env.advance(1000);
+  assert.equal(x.readyState, 4);
+  assert.equal(x.status, 206);
+  assert.equal(x.loadCalls, 1);
+  assert.equal(x.endCalls, 1);
+  const body = new Uint8Array(x.response);
+  assert.equal(body.length, 1500000);
+  [0, 749999, 750000, 1499999].forEach((i) => assert.equal(body[i], fileByte(5000000 + i), "byte " + i));
+  assert.ok(progress.length >= 2, "progress while the halves arrive");
+  assert.equal(progress[progress.length - 1], 1500000, "progress counts both halves");
+  assert.ok(progress.every((v, i) => i === 0 || v >= progress[i - 1]));
+  assert.equal(x.getResponseHeader("content-length"), "1500000");
+  assert.equal(x.getResponseHeader("content-type"), "video/mp4");
+
+  const diag = env.api.getDiagnostics();
+  assert.equal(diag.parallel.fragments, 1);
+  assert.equal(diag.parallel.recent[0].parts.length, 2);
+  assert.equal(diag.parallel.recent[0].host, COSOV);
+  assert.equal(diag.session.hosts[COSOV].requests, 1, "one fragment to the engine, as before");
+  const blob = JSON.stringify(diag.parallel);
+  ["?", "upgcxcode", "42231991605"].forEach((needle) => assert.equal(blob.includes(needle), false));
+});
+
+test("a small fragment goes out as the player sent it, and so does everything with the setting off", async () => {
+  const env = loadEngine({ parallel: true, race: { [COSOV]: { ms: 50, status: 206 } } });
+  env.parse(playurl());
+  const small = env.playerRequest(cosovUrl(FILE), "0-99999");
+  assert.notEqual(small.sentAt, undefined);
+  assert.equal(env.fetches.length, 0);
+
+  env.api.setConfig({ parallelFetch: false });
+  const large = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  assert.notEqual(large.sentAt, undefined);
+  assert.equal(env.fetches.length, 0);
+});
+
+test("a half refused before anything answered sends the player's own request; twice that works, and splitting stops", async () => {
+  const env = loadEngine({ parallel: true, race: {
+    [COSOV]: (call) => (/^(5750000|7250000)-/.test(call.range) ? { ms: 50, status: 403 } : { ms: 300, status: 206 })
+  } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  await env.advance(100);
+  assert.notEqual(x.sentAt, undefined, "handed back to the player's request");
+  assert.equal(env.fetches[0].aborted, true, "the other half is cancelled");
+  assert.equal(x.readyState, 1, "the object is the player's own again");
+  assert.equal(x.loadCalls, undefined, "the player saw nothing of the split");
+  x.finish(206, 1500000);
+  assert.equal(env.api.getDiagnostics().parallel.handedBack, 1);
+  assert.equal(env.api.getDiagnostics().parallel.suspect, 1, "the whole request worked where a half was refused");
+
+  const y = env.playerRequest(cosovUrl(FILE), "6500000-7999999");
+  await env.advance(100);
+  y.finish(206, 1500000);
+  assert.equal(env.api.getDiagnostics().parallel.stoppedBecause, "half-refused");
+
+  const before = env.fetches.length;
+  const z = env.playerRequest(cosovUrl(FILE), "8000000-9499999");
+  assert.notEqual(z.sentAt, undefined);
+  assert.equal(env.fetches.length, before, "no more splitting on this page");
+});
+
+test("the player's abort cancels both halves and ends the request as an abort", async () => {
+  const env = loadEngine({ parallel: true, race: { [COSOV]: { ms: 100, status: 206, chunks: 10, chunkMs: 100 } } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  await env.advance(350);
+  assert.equal(x.readyState, 3, "bytes are flowing");
+  x.abort();
+  assert.equal(x.abortHandlerCalls, 1);
+  assert.equal(x.endCalls, 1);
+  assert.equal(x.loadCalls, undefined);
+  assert.equal(x.readyState, 0);
+  assert.equal(x.status, 0);
+  assert.equal(x.response, null);
+  env.fetches.forEach((f) => assert.equal(f.aborted, true));
+  await env.advance(2000);
+  assert.equal(x.endCalls, 1, "nothing more after the abort");
+  assert.equal(env.api.getDiagnostics().session.hosts[COSOV].errors, 0, "a cancel says nothing about the host");
+});
+
+test("a half that breaks is fetched again from where it stopped", async () => {
+  let second = 0;
+  const env = loadEngine({ parallel: true, race: {
+    [COSOV]: (call) => {
+      if (call.range.startsWith("5000000-")) {
+        return { ms: 100, status: 206 };
+      }
+      second += 1;
+      return second === 1 ? { ms: 100, status: 206, chunks: 4, breakAfter: 300000 } : { ms: 100, status: 206 };
+    }
+  } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  await env.advance(1000);
+  assert.deepEqual(env.fetches.map((f) => f.range), halves.concat(["6050000-6499999"]),
+    "the retry asks only for what is missing");
+  assert.equal(x.status, 206);
+  assert.equal(x.loadCalls, 1);
+  const body = new Uint8Array(x.response);
+  [1049999, 1050000, 1499999].forEach((i) => assert.equal(body[i], fileByte(5000000 + i), "byte " + i));
+  assert.equal(env.api.getDiagnostics().parallel.halfRetries, 1);
+  assert.equal(env.api.getDiagnostics().parallel.recent[0].parts[1].retried, true);
+});
+
+test("a half that breaks twice ends the request as a network error, which the player retries", async () => {
+  const env = loadEngine({ parallel: true, race: {
+    [COSOV]: (call) => (call.range.startsWith("5000000-")
+      ? { ms: 100, status: 206 }
+      : { ms: 100, status: 206, chunks: 4, breakAfter: 100000 })
+  } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  let errors = 0;
+  x.onerror = () => { errors += 1; };
+  await env.advance(1000);
+  assert.equal(errors, 1);
+  assert.equal(x.endCalls, 1);
+  assert.equal(x.loadCalls, undefined);
+  assert.equal(x.readyState, 4);
+  assert.equal(x.status, 0);
+  assert.equal(x.response, null);
+  const diag = env.api.getDiagnostics();
+  assert.equal(diag.parallel.failed, 1);
+  assert.equal(diag.parallel.stoppedBecause, null, "a failing host is not a failing split");
+  assert.equal(diag.session.hosts[COSOV].errors, 1, "counted against the host, as the player's own failure would be");
+});
+
+test("the player's timeout still applies to a split request", async () => {
+  const env = loadEngine({ parallel: true, config: { stallRecovery: false }, race: { [COSOV]: { ms: 20000, status: 206 } } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+  await env.advance(9900);
+  assert.equal(x.timeoutCalls, undefined);
+  await env.advance(200);
+  assert.equal(x.timeoutCalls, 1, "xhr.timeout is 10 s in the helper");
+  assert.equal(x.endCalls, 1);
+  assert.equal(x.status, 0);
+  env.fetches.forEach((f) => assert.equal(f.aborted, true));
+});
+
+test("the player asking again for a fragment a split just delivered stops splitting after two", async () => {
+  const env = loadEngine({ parallel: true, race: { [COSOV]: { ms: 50, status: 206 } } });
+  env.parse(playurl());
+  for (let i = 0; i < 2; i += 1) {
+    const x = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+    await env.advance(200);
+    assert.equal(x.status, 206);
+    const again = env.playerRequest(cosovUrl(FILE), SPLIT_RANGE);
+    assert.notEqual(again.sentAt, undefined, "the repeat goes out whole");
+    again.finish(206, 1500000);
+  }
+  const diag = env.api.getDiagnostics();
+  assert.equal(diag.parallel.suspect, 2);
+  assert.equal(diag.parallel.stoppedBecause, "asked-again");
 });
