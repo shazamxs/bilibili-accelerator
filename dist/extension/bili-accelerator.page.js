@@ -323,6 +323,14 @@
     return cleanHost(config.pcdnHost) || CDN_HOSTS[0];
   }
 
+  function isAkamaiHost(host) {
+    return /\.akamaized\.net(?::\d+)?$/i.test(cleanHost(host));
+  }
+
+  function isOnHost(url, host) {
+    return url.host.toLowerCase() === cleanHost(host).toLowerCase();
+  }
+
   function rewriteUrlDetail(value, rawConfig) {
     const config = normalizeConfig(rawConfig);
     const original = String(value || "");
@@ -367,15 +375,33 @@
     // page script hands this function a bad-only config there.
     const force = config.mode === "force";
     if (verdict.isSlow || verdict.isMcdn || (force && isBiliCdnHost(url.hostname))) {
-      const target = selectTarget(config);
+      let target = selectTarget(config);
+      // Akamai serves only the URL Bilibili issued for it: a host swap keeps
+      // the other host's signature and is refused with 403 (docs/vod-routing.md).
+      // A URL signed for another host stays as issued, and the playurl pass
+      // puts the representation's own Akamai URL first where it has one
+      // (promoteIssuedAkamai). PCDN and MCDN URLs go to the default UPOS
+      // target instead, which accepts their path. refusedHost marks both.
+      let refusedHost;
+      if (isAkamaiHost(target) && !isOnHost(url, target)) {
+        refusedHost = target;
+        if (!verdict.isSlow && !verdict.isMcdn) {
+          return { changed: false, original, url: original, reason: "akamai-signed", refusedHost };
+        }
+        target = DEFAULT_CONFIG.pcdnHost;
+      }
       const rewritten = replaceHost(url, target);
-      return {
+      const detail = {
         changed: rewritten !== original,
         original,
         url: rewritten,
         reason: verdict.isPcdn ? "pcdn-host" : (verdict.isMcdn ? "mcdn-host" : "cdn-host"),
         targetHost: target
       };
+      if (refusedHost) {
+        detail.refusedHost = refusedHost;
+      }
+      return detail;
     }
 
     return { changed: false, original, url: original, reason: "ok" };
@@ -496,6 +522,61 @@
       });
   }
 
+  // Where playurl payloads list a URL and its backups: DASH representations
+  // carry both spellings, durl entries carry url and backup_url.
+  const URL_LIST_KEYS = Object.freeze([
+    ["baseUrl", "backupUrl"],
+    ["base_url", "backup_url"],
+    ["url", "backup_url"]
+  ]);
+
+  // With Akamai as the fixed server, a primary URL the rules would send there
+  // can't be swapped onto it (rewriteUrlDetail's refusedHost). Bilibili often
+  // issued the same representation an Akamai URL among its backups, though:
+  // put that one first and the primary in its place, so the player's first
+  // request reaches Akamai as issued and its failover still has a host that
+  // works. Only a fixed server can be Akamai; auto selection hands the rules a
+  // UPOS target, so the player's backup order is left alone there
+  // (docs/vod-routing.md, "Not doing").
+  function promoteIssuedAkamai(entry, config, tracker) {
+    const target = selectTarget(config);
+    if (!isAkamaiHost(target)) {
+      return;
+    }
+    let recorded = false;
+    URL_LIST_KEYS.forEach(function promote(keys) {
+      const primary = entry[keys[0]];
+      const backups = entry[keys[1]];
+      if (typeof primary !== "string" || !Array.isArray(backups)) {
+        return;
+      }
+      const index = backups.findIndex(function isIssuedForTarget(candidate) {
+        const url = typeof candidate === "string" ? parseUrl(candidate) : null;
+        return !!url && isOnHost(url, target);
+      });
+      if (index === -1 || !rewriteUrlDetail(primary, config).refusedHost) {
+        return;
+      }
+      const issued = backups[index];
+      // A new array: the two spellings may share one in a payload built in JS.
+      const reordered = backups.slice();
+      reordered[index] = primary;
+      entry[keys[0]] = issued;
+      entry[keys[1]] = reordered;
+      tracker.changed = true;
+      if (!recorded) {
+        recorded = true;
+        tracker.rewrites.push({
+          changed: true,
+          original: primary,
+          url: issued,
+          reason: "akamai-promote",
+          targetHost: target
+        });
+      }
+    });
+  }
+
   function rewriteObject(value, rawConfig, state, depth, seen) {
     const config = normalizeConfig(rawConfig);
     const tracker = state || { changed: false, rewrites: [] };
@@ -531,6 +612,7 @@
       return value;
     }
 
+    promoteIssuedAkamai(value, config, tracker);
     for (const key of Object.keys(value)) {
       value[key] = rewriteObject(value[key], config, tracker, level + 1, visited);
     }

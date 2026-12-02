@@ -509,6 +509,30 @@ test("a PCDN base URL gives way to Bilibili's own backup, and backupUrl gains no
   assert.deepEqual(Array.from(healthy.data.dash.video[0].backupUrl), [cdn], "issued backups stay as issued");
 });
 
+test("with Akamai as the fixed server, playurls lead with the issued Akamai URL and requests keep their signatures", () => {
+  // Swapping mirrorcosov's URL onto Akamai got a 403 for every representation
+  // based on mirrorcosov, and the player's next URL only after a retry delay.
+  const sandbox = loadPage();
+  const akam = "upos-hz-mirrorakam.akamaized.net";
+  sandbox.BiliAccelerator.setConfig({ selection: "fixed", mode: "force", pcdnHost: akam });
+  const akamUrl = "https://" + akam + "/upgcxcode/1/2/3-1-30080.m4s?os=akam&hdnts=x";
+  const cosovUrl = "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/1/2/3-1-30080.m4s?os=cosovbv&upsig=y";
+  const parsed = sandbox.JSON.parse(JSON.stringify({
+    data: { dash: { video: [{ id: 80, baseUrl: cosovUrl, backupUrl: [akamUrl] }] } }
+  }));
+  const v0 = parsed.data.dash.video[0];
+  assert.equal(v0.baseUrl, akamUrl);
+  assert.deepEqual(Array.from(v0.backupUrl), [cosovUrl]);
+  assert.equal(sandbox.BiliAccelerator.getDiagnostics().recentRewrites[0].reason, "akamai-promote");
+
+  // The player's failover to the cosov URL goes out as issued.
+  const xhr = new sandbox.XMLHttpRequest();
+  xhr.open("GET", cosovUrl);
+  assert.equal(xhr._url, cosovUrl);
+  xhr.open("GET", akamUrl);
+  assert.equal(xhr._url, akamUrl);
+});
+
 test("advanced toggle is pinned as the panel footer (stays under cursor)", () => {
   const src = fs.readFileSync(path.join(__dirname, "../src/page/bili-accelerator.page.js"), "utf8");
   const bodyIdx = src.indexOf("panel.appendChild(body)");
