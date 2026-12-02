@@ -964,3 +964,154 @@ test("the player asking again for a fragment a split just delivered stops splitt
   assert.equal(diag.parallel.suspect, 2);
   assert.equal(diag.parallel.stoppedBecause, "asked-again");
 });
+
+// ---- the starting host, what hosts carried, failures ---------------------------
+
+const HISTORY_KEY = "biliAccelerator.hosts.v1." + Intl.DateTimeFormat().resolvedOptions().timeZone + "|en-US";
+const savedHistory = (env) => JSON.parse(env.store.get(HISTORY_KEY));
+
+test("a session starts on Akamai when the video was moved off mirrorcosov in every session here", async () => {
+  const at = Date.now();
+  const env = loadEngine({ storage: { [HISTORY_KEY]: JSON.stringify({ hosts: {
+    [COSOV]: { mbps: 2, n: 20, at, carried: { mbps: 8, n: 1, sessions: 3, left: 3, at } },
+    [AKAM]: { mbps: 20, n: 10, at, carried: { mbps: 30, n: 2, sessions: 2, left: 0, at } }
+  } }) } });
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+  assert.equal(hostOf(x.url), AKAM, "the first fragment already goes to Akamai");
+  const a = env.playerRequest(cosovUrl(AUDIO), "0-99999");
+  assert.equal(hostOf(a.url), AKAM, "and so does the audio");
+  const session = env.api.getDiagnostics().session;
+  assert.equal(session.assignedHost, COSOV);
+  assert.equal(session.activeHost, AKAM);
+  assert.deepEqual(JSON.parse(JSON.stringify(session.start)), { from: COSOV, to: AKAM, toMbps: 30, needMbps: 3.8, leftShare: 1 });
+  assert.equal(session.switches.length, 0, "not a switch: nothing was raced");
+});
+
+test("with nothing on record a session starts where the player sends it", async () => {
+  const env = loadEngine();
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+  assert.equal(hostOf(x.url), COSOV);
+  assert.equal(env.api.getDiagnostics().session.start, undefined);
+});
+
+test("what each host carried goes into the region's record once, when the player moves to another video", async () => {
+  const env = loadEngine();
+  env.parse(playurl());
+  env.video.ahead = 40;
+  for (let i = 0; i < 6; i += 1) {
+    const x = env.playerRequest(cosovUrl(FILE), (i * 1500000) + "-" + (i * 1500000 + 1499999));
+    await env.advance(300);
+    x.finish(206, 1500000);   // 40 Mbps
+  }
+  const before = env.store.has(HISTORY_KEY) ? savedHistory(env) : { hosts: {} };
+  assert.equal((before.hosts[COSOV] || {}).carried, undefined, "nothing while the video plays");
+  const other = "/upgcxcode/77/16/50000000001/50000000001-1-30102.m4s";
+  env.playerRequest(cosovUrl(other), "0-999999");
+  const carried = savedHistory(env).hosts[COSOV].carried;
+  assert.equal(Math.round(carried.mbps), 40);
+  assert.equal(carried.n, 1);
+  assert.equal(carried.sessions, 1);
+  assert.equal(carried.left, 0);
+  env.playerRequest(cosovUrl(FILE), "9000000-9999999");
+  env.playerRequest(cosovUrl(other), "1000000-1999999");
+  assert.equal(savedHistory(env).hosts[COSOV].carried.sessions, 1, "a session counts once");
+  const region = env.api.getDiagnostics().regionMemory.hosts[COSOV];
+  assert.equal(region.carriedMbps, 40);
+  assert.equal(region.carriedSessions, 1);
+});
+
+test("the report says how each failed request failed", async () => {
+  const env = loadEngine();
+  env.parse(playurl());
+  const x = env.playerRequest(cosovUrl(FILE), "0-999999");
+  await env.advance(200);
+  x.fail();
+  const y = env.playerRequest(cosovUrl(FILE), "0-999999");
+  await env.advance(200);
+  y.finish(403, 0);
+  const log = JSON.parse(JSON.stringify(env.api.getDiagnostics().session.errorLog));
+  assert.deepEqual(log.map((e) => [e.host, e.what, e.ms]), [[COSOV, "network", 200], [COSOV, "http-403", 200]]);
+  assert.ok(log.every((e) => !Number.isNaN(Date.parse(e.at))));
+});
+
+const OTHER_CID = "50000000001";
+const otherPlayurl = () => JSON.parse(JSON.stringify(playurl()).split("42231991605").join(OTHER_CID));
+const OTHER_FILE = FILE.split("42231991605").join(OTHER_CID);
+
+// As in the Auckland tests: mirrorcosov is moved off within seconds, having
+// delivered a fraction of a MB. The session still counts.
+test("a host the video was moved off is on record however little it carried, and the next video starts elsewhere", async () => {
+  const at = Date.now();
+  const env = loadEngine({
+    race: { [AKAM]: { ms: 300, status: 206 }, [ALI]: { ms: 3000, status: 206 } },
+    storage: { [HISTORY_KEY]: JSON.stringify({ hosts: {
+      [COSOV]: { mbps: 6, n: 30, at, carried: { mbps: 8, n: 1, sessions: 1, left: 1, at } },
+      [AKAM]: { mbps: 40, n: 30, at, carried: { mbps: 24.5, n: 2, sessions: 2, left: 0, at } }
+    } }) }
+  });
+  env.parse(playurl());
+  const x = await slowStart(env);
+  assert.equal(hostOf(x.url), COSOV, "one session on record is not enough to start elsewhere");
+  await env.advance(2000);
+  const left = env.api.getDiagnostics().session.switches[0];
+  assert.equal(left.from, COSOV);
+  assert.equal(left.to, AKAM);
+
+  env.parse(otherPlayurl());
+  const next = env.playerRequest(cosovUrl(OTHER_FILE), "0-999999");
+  const cosov = savedHistory(env).hosts[COSOV].carried;
+  assert.equal(Math.round(cosov.sessions), 2);
+  assert.equal(Math.round(cosov.left), 2);
+  assert.equal(cosov.mbps, 8, "too little carried to change its rate");
+  assert.equal(hostOf(next.url), AKAM, "the next video starts on Akamai");
+  assert.equal(env.api.getDiagnostics().session.start.to, AKAM);
+});
+
+test("a hang the engine ended, and the player's own timeout, are in the error log with what had arrived", async () => {
+  const env = loadEngine({ race: { [ALI]: { ms: 900, status: 206 }, [AKAM]: { ms: 1000, status: 206 } } });
+  env.parse(playurl());
+  await hangAfterKeepingUp(env, "4500000-5999999");
+  await env.advance(1000);
+  assert.equal(env.api.getDiagnostics().session.races[0].retryOn, ALI);
+  await env.advance(3100);   // the retry's detour is over; the video is on mirrorcosov
+  const t = env.playerRequest(cosovUrl(FILE), "6000000-7499999");
+  await env.advance(500);
+  t.progress(200 * 1024);
+  await env.advance(5500);
+  t.readyState = 4;
+  t.emit("timeout", 0);
+  t.emit("loadend", 0);
+  const log = JSON.parse(JSON.stringify(env.api.getDiagnostics().session.errorLog));
+  assert.deepEqual(log.map((e) => [e.host, e.what, e.kb]), [[COSOV, "hung", undefined], [COSOV, "timeout", 200]]);
+  assert.equal(log[1].ms, 6000);
+});
+
+// The first Auckland test of build 9: the player's own 5 s timeout ended a
+// fragment on mirrorcosov and the player went on to Akamai by itself.
+test("a host counts as left when the video ended elsewhere, whoever moved it", async () => {
+  const env = loadEngine();
+  env.parse(playurl());
+  env.video.ahead = 40;
+  const x = env.playerRequest(cosovUrl(FILE), "0-1499999");
+  await env.advance(300);
+  x.progress(500000);
+  await env.advance(4700);
+  x.readyState = 4;
+  x.emit("timeout", 0);
+  x.emit("loadend", 0);
+  for (let i = 0; i < 4; i += 1) {
+    const y = env.playerRequest(akamUrl(FILE), (i * 1500000) + "-" + (i * 1500000 + 1499999));
+    assert.equal(hostOf(y.url), AKAM, "the player's own failover, untouched");
+    await env.advance(300);
+    y.finish(206, 1500000);
+  }
+  assert.equal(env.api.getDiagnostics().session.switches.length, 0, "no switch of ours");
+  env.parse(otherPlayurl());
+  env.playerRequest(cosovUrl(OTHER_FILE), "0-999999");
+  const hosts = savedHistory(env).hosts;
+  assert.equal(hosts[COSOV].carried.left, 1);
+  assert.equal(hosts[COSOV].carried.sessions, 1);
+  assert.equal(hosts[AKAM].carried.left, 0, "where the video ended");
+});

@@ -405,3 +405,95 @@ test("surveyTargets lists the pool mirrors a swap can reach, minus issued and se
   assert.deepEqual(routing.surveyTargets(rep, [COSOV, OV_ALI, ALI, HW, AKAM], history, 25 * HOUR), [OV_ALI, ALI, HW],
     "once the rest is over, the host is checked again");
 });
+
+// ---- the starting host -------------------------------------------------------
+
+const DAY = 24 * HOUR;
+const carried = (mbps, n, sessions, left, at) => ({ mbps, n, sessions, left, at });
+// As from Auckland: the video was moved off mirrorcosov in every session;
+// Akamai carried 30 Mbps and was moved off in one session of five.
+function aucklandHistory(now) {
+  return {
+    hosts: {
+      [COSOV]: { mbps: 6, n: 40, at: now, carried: carried(9, 2, 3, 3, now) },
+      [AKAM]: { mbps: 38, n: 40, at: now, carried: carried(30, 5, 5, 1, now) },
+      [ALI]: { mbps: 8.5, n: 35, at: now, carried: carried(50, 2, 2, 0, now) }
+    }
+  };
+}
+const startFrom = (over) => routing.pickStart(Object.assign({
+  assigned: COSOV, issued: [COSOV, AKAM], requiredBps: 15.6e6, history: aucklandHistory(10 * DAY), now: 10 * DAY
+}, over));
+
+test("a session starts on the other issued host when the video was moved off the player's host in most sessions", () => {
+  assert.deepEqual(startFrom({}), { host: AKAM, toMbps: 30, leftShare: 1 });
+  // Its average doesn't matter: mirrorcosov was left at 19 Mbps for one
+  // video and at 3.8 for the next.
+  const h = aucklandHistory(10 * DAY);
+  h.hosts[COSOV].carried.mbps = 20;
+  assert.equal(startFrom({ history: h, requiredBps: 9.8e6 }).host, AKAM);
+});
+
+test("the player's host keeps the start when it was left in fewer than half its sessions, or in too few", () => {
+  const h = aucklandHistory(10 * DAY);
+  h.hosts[COSOV].carried = carried(9, 2, 4, 1, 10 * DAY);
+  assert.equal(startFrom({ history: h }), null, "one session in four");
+  h.hosts[COSOV].carried = carried(9, 2, 4, 2, 10 * DAY);
+  assert.equal(startFrom({ history: h }).host, AKAM, "half is enough");
+  h.hosts[COSOV].carried = carried(9, 0, 1, 1, 10 * DAY);
+  assert.equal(startFrom({ history: h }), null, "one session is not a pattern");
+  // The record fades: after four days, three sessions weigh about 1.2.
+  assert.equal(startFrom({ now: 14 * DAY }), null);
+  // A record from before sessions were counted says nothing either way.
+  h.hosts[COSOV].carried = { mbps: 9, n: 4, at: 10 * DAY };
+  assert.equal(startFrom({ history: h }), null);
+  assert.equal(startFrom({ requiredBps: 0 }), null);
+});
+
+test("the other host must have carried enough for the video, and not be left that often itself", () => {
+  const h = aucklandHistory(10 * DAY);
+  assert.equal(startFrom({ requiredBps: 26e6 }), null, "30 Mbps is under 1.2 x 26");
+  h.hosts[AKAM].carried = carried(30, 2, 2, 1, 10 * DAY);
+  assert.equal(startFrom({ history: h }), null, "left in one session of two");
+  h.hosts[AKAM].carried = carried(null, 0, 3, 0, 10 * DAY);
+  assert.equal(startFrom({ history: h }), null, "never carried enough to be rated");
+  h.hosts[AKAM] = { mbps: 40, n: 40, at: 10 * DAY };
+  assert.equal(startFrom({ history: h }), null, "race samples alone don't count");
+  h.hosts[AKAM].carried = carried(30, 5, 5, 0, 10 * DAY);
+  h.hosts[AKAM].streak = 1;
+  h.hosts[AKAM].lastKind = "refused";
+  h.hosts[AKAM].lastFailAt = 10 * DAY - HOUR;
+  assert.equal(startFrom({ history: h }), null, "set aside for the region");
+});
+
+test("only hosts Bilibili issued are a start, however well a pool mirror has carried", () => {
+  assert.equal(startFrom({ issued: [COSOV] }), null);
+});
+
+test("each session goes on record with its rate if it carried enough, and whether the video was moved off", () => {
+  const now = 10 * DAY;
+  let h = routing.recordCarried({}, COSOV, { mbps: 8, left: false }, now);
+  h = routing.recordCarried(h, COSOV, { mbps: null, left: true }, now);
+  h = routing.recordCarried(h, COSOV, { mbps: 20, left: true }, now + 3 * DAY);
+  const c = routing.carriedRate(h, COSOV, now + 3 * DAY);
+  assert.deepEqual(c, { mbps: 16, n: 1.5, sessions: 2, left: 1.5 });
+  assert.equal(h.hosts[COSOV].n, 0, "race samples are kept apart");
+  assert.equal(routing.carriedRate(h, AKAM, now), null);
+});
+
+// ---- failed hosts ------------------------------------------------------------
+
+test("a host that failed twice in a session sits out for two minutes, longer with each failure after", () => {
+  const MIN = 60 * 1000;
+  const failed = { [AKAM]: { count: 2, at: 0 }, [COSOV]: { count: 1, at: 0 }, [ALI]: { count: 4, at: 0 } };
+  assert.deepEqual(routing.failedNow(failed, MIN), { [AKAM]: 2, [ALI]: 4 });
+  assert.deepEqual(routing.failedNow(failed, 2 * MIN + 1), { [ALI]: 4 }, "back after two minutes");
+  assert.deepEqual(routing.failedNow(failed, 7 * MIN), { [ALI]: 4 }, "four failures: eight minutes");
+  assert.deepEqual(routing.failedNow(failed, 8 * MIN + 1), {});
+  assert.deepEqual(routing.failedNow({ [ALI]: { count: 12, at: 0 } }, 16 * MIN + 1), {}, "never more than 16 minutes");
+  const picks = routing.pickChallengers({
+    candidates: [COSOV, AKAM, ALI], current: COSOV, issued: [COSOV, AKAM],
+    measured: {}, failed: routing.failedNow(failed, 3 * MIN), lost: {}, history: {}, now: 3 * MIN, random: () => 0.99
+  });
+  assert.deepEqual(picks, [AKAM], "Akamai races again; mirrorali is still out");
+});

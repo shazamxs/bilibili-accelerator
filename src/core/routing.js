@@ -59,6 +59,21 @@
   const MAX_COOLDOWN_MS = 120000;
   const LOST_RACE_REST_MS = 60000;
 
+  // A host that failed ERROR_LIMIT requests in a session sits out of races
+  // for two minutes after its latest failure, twice as long for each failure
+  // after that, up to a quarter of an hour. It used to sit out the rest of
+  // the session: in an Auckland session Akamai and mirrorcosov had each
+  // failed twice within the first minute, and every later race had nobody
+  // to try. Failures say "not now", and a race is cheap.
+  const FAILED_REST_MS = 2 * 60 * 1000;
+  const FAILED_REST_MAX_MS = 16 * 60 * 1000;
+
+  // Starting a session off the player's host (pickStart). The counts are
+  // decayed weights: 1.5 is two sessions within about three days, 0.5 one.
+  const START_MIN_SESSIONS = 1.5;
+  const START_MIN_RATED = 0.5;
+  const START_LEFT_SHARE = 0.5;
+
   const HISTORY_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
   const RECENT_FAILURE_MS = 60 * 60 * 1000;
 
@@ -548,6 +563,111 @@
     return h;
   }
 
+  // What each host did in the sessions it played in, per region, with the
+  // same three-day half-life as race samples:
+  //   mbps, n    what it carried: a session's video bytes from it over the
+  //              time its fragments took, first byte included, for sessions
+  //              in which it carried at least a few MB. Races fetch 768 KB on
+  //              a fresh connection, which mostly measures the round trip:
+  //              from Auckland, mirrorali raced at about 8 Mbps and then
+  //              carried a 4K video at 50.
+  //   sessions   the sessions it played in
+  //   left       of those, the ones in which the video was on it and ended
+  //              on another host
+  //   outcome: { mbps (or null), left }
+  function recordCarried(history, host, outcome, now) {
+    const h = history && typeof history === "object" ? history : {};
+    h.hosts = h.hosts || {};
+    const rec = h.hosts[host] || { mbps: 0, n: 0, at: now };
+    const prev = rec.carried || {};
+    const decay = Math.pow(0.5, Math.max(0, now - (prev.at || now)) / HISTORY_HALF_LIFE_MS);
+    const n = (prev.n || 0) * decay;
+    const rated = outcome.mbps > 0;
+    rec.carried = {
+      mbps: rated ? ((prev.mbps || 0) * n + outcome.mbps) / (n + 1) : prev.mbps || 0,
+      n: rated ? n + 1 : n,
+      // Records from before sessions were counted have no left count either.
+      sessions: (prev.sessions || 0) * decay + 1,
+      left: (prev.left || 0) * decay + (outcome.left ? 1 : 0),
+      at: now
+    };
+    h.hosts[host] = rec;
+    return h;
+  }
+
+  // The record above with its counts decayed to now, or null.
+  function carriedRate(history, host, now) {
+    const c = history && history.hosts && history.hosts[host] && history.hosts[host].carried;
+    if (!c) {
+      return null;
+    }
+    const decay = Math.pow(0.5, Math.max(0, (now || c.at) - c.at) / HISTORY_HALF_LIFE_MS);
+    return {
+      mbps: c.n > 0 ? c.mbps : null,
+      n: (c.n || 0) * decay,
+      sessions: (c.sessions || 0) * decay,
+      left: (c.left || 0) * decay
+    };
+  }
+
+  function leftOften(c) {
+    return !!c && c.sessions >= START_MIN_SESSIONS && c.left / c.sessions >= START_LEFT_SHARE;
+  }
+
+  // A session starts on the host the player was sent to, Bilibili's choice
+  // for the region, and the first-fragment check moves it if it is slow.
+  // From some regions that host can't carry the video, session after
+  // session: from Auckland, mirrorcosov was moved off for being slow in
+  // every session in the field reports, after 3 to 24 s and often a stall.
+  // So when the video ended elsewhere in at least half of the player's
+  // host's recent sessions (two at least), the session starts on the other host
+  // Bilibili issued for it, if that one has carried at least 1.2 times what
+  // this video needs and isn't left that often itself.
+  //
+  // Only issued hosts: their URLs are Bilibili's own, so the first request
+  // can't be refused for a borrowed signature, and pool mirrors still come
+  // in through races. Being moved off is the signal rather than an average
+  // rate, because mirrorcosov is uneven: it was left at 19 Mbps for a video
+  // needing 17.5, then at 3.8 for one needing 9.8. The first-fragment check
+  // applies to the host chosen as to any other. Once the player's host stops
+  // getting sessions its record fades, and within a few days it gets one
+  // again.
+  //   input: { assigned, issued, requiredBps, history, now }
+  //   returns { host, toMbps, leftShare } or null
+  function pickStart(input) {
+    const i = input || {};
+    const need = (i.requiredBps || 0) / 1e6;
+    const from = carriedRate(i.history, i.assigned, i.now);
+    if (!(need > 0) || !leftOften(from)) {
+      return null;
+    }
+    let best = null;
+    (i.issued || []).forEach(function (h) {
+      const c = carriedRate(i.history, h, i.now);
+      if (h === i.assigned || isSetAside(i.history, h, i.now) || !c || c.n < START_MIN_RATED || leftOften(c)) {
+        return;
+      }
+      if (c.mbps >= SHORTFALL_RATE_FACTOR * need && (!best || c.mbps > best.toMbps)) {
+        best = { host: h, toMbps: c.mbps, leftShare: from.left / from.sessions };
+      }
+    });
+    return best;
+  }
+
+  // The hosts still sitting out, as { host: failures }, from a session's
+  // { host: { count, at } }. See FAILED_REST_MS.
+  function failedNow(failed, now) {
+    const out = {};
+    Object.keys(failed || {}).forEach(function (h) {
+      const f = failed[h];
+      if (f && f.count >= ERROR_LIMIT &&
+          now - f.at < Math.min(FAILED_REST_MAX_MS, FAILED_REST_MS * Math.pow(2, f.count - ERROR_LIMIT))) {
+        out[h] = f.count;
+      }
+    });
+    return out;
+  }
+
   function recordFailure(history, host, now) {
     const h = history && typeof history === "object" ? history : {};
     h.hosts = h.hosts || {};
@@ -662,6 +782,8 @@
     stuckVerdict,
     evaluate,
     pickChallengers,
+    pickStart,
+    failedNow,
     raceVerdict,
     stuckRaceVerdict,
     nextCooldown,
@@ -670,6 +792,8 @@
     isSetAside,
     setAsideUntil,
     recordSample,
+    recordCarried,
+    carriedRate,
     recordFailure,
     fetchOutcome,
     recordOutcome,

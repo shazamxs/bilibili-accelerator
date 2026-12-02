@@ -33,6 +33,7 @@
   // A request that fails on the active host sends its retry elsewhere for this
   // long, so taking over routing never disables the player's own failover.
   const AVOID_MS = 3000;
+  const CARRIED_MIN_BYTES = 4 * 1024 * 1024;   // as much as a shortfall race acts on
   const MANUAL_SPACING_MS = 10000;
   const VERDICT_NOTE_MS = 12000;
   const MAX_SESSIONS = 4;
@@ -645,6 +646,7 @@
             }
           });
           xhr.addEventListener("abort", function onAbort() { req.aborted = true; });
+          xhr.addEventListener("timeout", function onTimeout() { req.timedOut = true; });
           xhr.addEventListener("loadend", function onEnd(event) {
             endRequest(req, xhr.status, event && typeof event.loaded === "number" ? event.loaded : 0);
           });
@@ -775,6 +777,7 @@
     const range = routing.parseRange(meta.range);
     const total = range.length;
     const data = new Uint8Array(total);
+    req.split = true;
     const size = Math.ceil(total / SPLIT_PARTS);
     const parts = [];
     for (let from = 0; from < total; from += size) {
@@ -1264,6 +1267,9 @@
       table: { cid, reps: {} },
       requiredBps: 0,
       assigned: null,        // the host the player used first
+      started: null,         // { from, to, ... }: started off the player's host (routing.pickStart)
+      startChecked: false,
+      onPlayerPage: false,   // only these sessions go into what hosts carried
       firstVideoAt: null,    // when the player first asked for a video fragment
       lastHost: null,        // the host of the latest video request
       active: null,          // where the engine routes; null leaves the player's URLs alone
@@ -1279,9 +1285,11 @@
       nextRaceAt: 0,
       cooldownMs: 0,
       manualAt: -Infinity,
-      failed: {},
+      failed: {},            // host -> { count, at }: failed requests (routing.failedNow)
       lost: {},
       measured: {},
+      carriedKept: false,    // what each host carried is in history (keepCarried)
+      errorLog: [],          // the latest failed requests, for the report
       races: [],
       switches: [],
       stalls: 0,
@@ -1385,6 +1393,7 @@
     if (kind === "video") {
       // Nothing to watch until a video fragment is actually requested.
       startEngine();
+      leaveCurrentFor(session);
       engine.current = session;
       session.lastVideoKey = key;
       session.lastHost = req.host;
@@ -1393,6 +1402,9 @@
       }
       if (session.firstVideoAt === null) {
         session.firstVideoAt = req.startedAt;
+        // A hover preview's small fragments measure the round trip more than
+        // the host, so only a video page's sessions go into what hosts carried.
+        session.onPlayerPage = isPlayerPage();
       }
       if (rep && rep.bandwidth > session.requiredBps) {
         session.requiredBps = rep.bandwidth;
@@ -1436,7 +1448,15 @@
     stats.requests += 1;
     if (missedDeadline || !((status === 200 || status === 206) && loaded > 0)) {
       stats.errors.push(now);
-      session.failed[req.host] = (session.failed[req.host] || 0) + 1;
+      // An error or a timeout reports 0 bytes in its events, whatever had
+      // arrived; the request's own progress says how far it got.
+      const got = Math.max(loaded || 0, req.loaded || 0);
+      noteFailed(session, req.host, now, missedDeadline ? "no-first-byte"
+        : req.timedOut ? "timeout" : status ? "http-" + status : got > 0 ? "broken" : "network", {
+        ms: Math.round(now - req.startedAt),
+        kb: got > 0 ? Math.round(got / 1024) : undefined,
+        split: req.split || undefined
+      });
       engine.history = routing.recordFailure(engine.history, req.host, Date.now());
       if (session.active && req.host === session.active) {
         session.avoid = { host: req.host, until: now + AVOID_MS };
@@ -1489,6 +1509,9 @@
     if (session.detour && nowMs() < session.detour.until) {
       return routing.urlFor(rep, session.detour.host) || url;
     }
+    if (!session.active && !session.startChecked && rep.kind === "video") {
+      startOffAssigned(session, rep, url);
+    }
     if (!session.active) {
       return url;
     }
@@ -1499,6 +1522,33 @@
       target = session.fallback;
     }
     return (target && routing.urlFor(rep, target)) || url;
+  }
+
+  // The first video request of a session: start it on another issued host
+  // if the region's record says the player's can't carry this video
+  // (routing.pickStart).
+  function startOffAssigned(session, rep, url) {
+    session.startChecked = true;
+    // The previous video's record has to be in before this decision, and
+    // the request is only being opened.
+    leaveCurrentFor(session);
+    const assigned = hostOfUrl(url);
+    const pick = routing.pickStart({
+      assigned,
+      issued: rep.issued,
+      requiredBps: rep.bandwidth,
+      history: engine.history,
+      now: Date.now()
+    });
+    if (!pick || !routing.urlFor(rep, pick.host)) {
+      return;
+    }
+    session.assigned = assigned;
+    session.active = pick.host;
+    session.started = {
+      from: assigned, to: pick.host, toMbps: round1(pick.toMbps), needMbps: round1(rep.bandwidth / 1e6),
+      leftShare: Math.round(pick.leftShare * 100) / 100
+    };
   }
 
   function bufferAhead() {
@@ -1649,6 +1699,62 @@
     return true;
   }
 
+  function noteFailed(session, host, now, what, detail) {
+    const f = session.failed[host] || { count: 0, at: now };
+    f.count += 1;
+    f.at = now;
+    session.failed[host] = f;
+    logError(session, host, what, detail);
+  }
+
+  function logError(session, host, what, detail) {
+    session.errorLog.push(Object.assign({ at: new Date().toISOString(), host, what }, detail || {}));
+    if (session.errorLog.length > 12) {
+      session.errorLog.shift();
+    }
+  }
+
+  // What each host did in a session goes into the region's record once, when
+  // the session ends: the player moves to another video, or the page goes
+  // (routing.recordCarried). A host is on record for the session if it
+  // carried CARRIED_MIN_BYTES of video, with its rate, or if the video was on
+  // it and ended elsewhere, however little it had carried: the worse the
+  // host, the sooner it is left (mirrorcosov once delivered 0.2 MB before a
+  // race moved the video). Who moved it doesn't matter: in another session
+  // the player's own 5 s timeout ended a fragment on mirrorcosov and the
+  // player went on to Akamai by itself, with no switch of ours.
+  function keepCarried(session) {
+    if (!session || session.carriedKept || !session.onPlayerPage) {
+      return;
+    }
+    session.carriedKept = true;
+    const wall = Date.now();
+    let kept = false;
+    // The hosts the video was on: where it started, and where each switch
+    // took it. A retry sent elsewhere for a moment is not among them.
+    const onHosts = [session.started ? session.started.to : session.assigned]
+      .concat(session.switches.map(function (sw) { return sw.to; }));
+    const endedOn = session.active || session.lastHost;
+    Object.keys(session.hosts).forEach(function (host) {
+      const est = session.hosts[host].est;
+      const mbps = est.bytes() >= CARRIED_MIN_BYTES && est.ms() > 0 ? est.bytes() * 8 / est.ms() / 1000 : null;
+      const left = onHosts.indexOf(host) !== -1 && host !== endedOn;
+      if (mbps !== null || left) {
+        engine.history = routing.recordCarried(engine.history, host, { mbps, left }, wall);
+        kept = true;
+      }
+    });
+    if (kept) {
+      saveHistory();
+    }
+  }
+
+  function leaveCurrentFor(session) {
+    if (engine.current && engine.current !== session) {
+      keepCarried(engine.current);
+    }
+  }
+
   // Errors within the window, or only those before a given time.
   function recentErrors(stats, now, before) {
     return stats.errors.filter(function (t) {
@@ -1685,7 +1791,7 @@
       current,
       issued: rep.issued,
       measured: session.measured,
-      failed: session.failed,
+      failed: routing.failedNow(session.failed, now),
       lost: session.lost,
       history: engine.history,
       now: wall
@@ -1873,7 +1979,7 @@
           session.fallback = r.host;
         }
       } else {
-        session.failed[r.host] = (session.failed[r.host] || 0) + 1;
+        noteFailed(session, r.host, nowMs(), "race-" + outcome, { ms: Math.round(r.ms), status: r.status || undefined });
       }
       engine.history = routing.recordOutcome(engine.history, r.host, outcome, wall);
     });
@@ -2036,6 +2142,11 @@
       return;
     }
     hostStats(session, req.host || current).errors.push(nowMs());
+    logError(session, req.host || current, "hung", {
+      ms: Math.round(nowMs() - req.startedAt),
+      kb: req.loaded > 0 ? Math.round(req.loaded / 1024) : undefined,
+      split: req.split || undefined
+    });
   }
 
   function progressEvent(type) {
@@ -2206,7 +2317,9 @@
       bufferS: round1(bufferAhead()),
       stalls: session.stalls,
       seekStalls: session.seekStalls,
+      start: session.started || undefined,
       hosts,
+      errorLog: session.errorLog.slice(),
       issued,
       races: session.races.slice(),
       switches: session.switches.slice()
@@ -2258,9 +2371,13 @@
     Object.keys(history.hosts || {}).forEach(function (host) {
       const rec = history.hosts[host] || {};
       const until = routing.setAsideUntil(history, host);
+      const carried = routing.carriedRate(history, host, wall);
       hosts[host] = {
         mbps: rec.n > 0 ? round1(rec.mbps) : null,
         samples: round1(rec.n || 0),
+        carriedMbps: carried ? round1(carried.mbps) : null,
+        carriedSessions: carried ? round1(carried.sessions) : 0,
+        leftForSlowness: carried ? round1(carried.left) : 0,
         setAsideUntil: until > wall ? new Date(until).toISOString() : null,
         failStreak: rec.streak || 0,
         lastFailure: rec.lastKind || null
@@ -2891,7 +3008,10 @@
     document.addEventListener("webkitfullscreenchange", refreshImmersive);
     document.addEventListener("visibilitychange", onVisibilityChange);
     if (typeof root.addEventListener === "function") {
-      root.addEventListener("pagehide", function () { engine.leaving = true; });
+      root.addEventListener("pagehide", function () {
+        engine.leaving = true;
+        keepCarried(engine.current);
+      });
     }
     ensurePlayerObserver();
     setInterval(ensurePlayerObserver, 1500);
@@ -2913,6 +3033,7 @@
       notes: {
         native: function (server) { return "Native server · " + server; },
         switched: function (server) { return "Switched to " + server; },
+        started: function (server) { return "Started on " + server + ", faster here"; },
         fixed: function (server) { return "Fixed server · " + server; },
         short: "The current server is too slow for this video",
         failing: "The current server is failing requests",
@@ -2970,6 +3091,7 @@
       notes: {
         native: function (server) { return "原生线路 · " + server; },
         switched: function (server) { return "已切换到 " + server; },
+        started: function (server) { return "已选用以往更快的 " + server; },
         fixed: function (server) { return "固定线路 · " + server; },
         short: "当前线路速度不足",
         failing: "当前线路请求失败",
@@ -3051,7 +3173,8 @@
       short: rateBps !== null && session.requiredBps > 0 &&
         rateBps < routing.SHORTFALL_RATE_FACTOR * session.requiredBps,
       // A retry can pin the video to the host it is on without switching it.
-      switched: session.switches.length > 0 && !!session.active && session.active !== session.assigned
+      switched: session.switches.length > 0 && !!session.active && session.active !== session.assigned,
+      started: !!session.started && !session.switches.length && session.active === session.started.to
     };
     if (session.racing) {
       info.key = "testing";
@@ -3112,7 +3235,7 @@
     if (config.selection !== "auto") {
       return n.fixed(server);
     }
-    return info.switched ? n.switched(server) : n.native(server);
+    return info.switched ? n.switched(server) : info.started ? n.started(server) : n.native(server);
   }
 
   function countText(info) {
