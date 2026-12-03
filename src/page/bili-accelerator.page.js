@@ -33,7 +33,13 @@
   // A request that fails on the active host sends its retry elsewhere for this
   // long, so taking over routing never disables the player's own failover.
   const AVOID_MS = 3000;
-  const CARRIED_MIN_BYTES = 4 * 1024 * 1024;   // as much as a shortfall race acts on
+  // Video fragments the region's record and the session trace take: init and
+  // index segments are a few KB and say nothing about a host's speed.
+  const FRAGMENT_MIN_BYTES = 128 * 1024;
+  const TRACE_LENGTH = 80;
+  // The region's record is saved at most this often while a video plays, and
+  // when the page goes.
+  const HISTORY_SAVE_MS = 10000;
   const MANUAL_SPACING_MS = 10000;
   const VERDICT_NOTE_MS = 12000;
   const MAX_SESSIONS = 4;
@@ -255,9 +261,19 @@
     try {
       const raw = root.localStorage.getItem(HISTORY_PREFIX + regionKey());
       const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && typeof parsed === "object" && parsed.hosts && typeof parsed.hosts === "object"
-        ? parsed
-        : { hosts: {} };
+      if (!parsed || typeof parsed !== "object" || !parsed.hosts || typeof parsed.hosts !== "object") {
+        return { hosts: {} };
+      }
+      // Records of earlier test builds, under names nothing reads any more:
+      // carried (builds 6 to 12, per session) and frag (build 13, which took
+      // a failed fragment at what had arrived, and hover previews too).
+      Object.keys(parsed.hosts).forEach(function (host) {
+        if (parsed.hosts[host] && typeof parsed.hosts[host] === "object") {
+          delete parsed.hosts[host].carried;
+          delete parsed.hosts[host].frag;
+        }
+      });
+      return parsed;
     } catch (_) {
       return { hosts: {} };
     }
@@ -265,6 +281,7 @@
 
   function saveHistory() {
     try {
+      engine.savedAt = nowMs();
       root.localStorage.setItem(HISTORY_PREFIX + regionKey(), JSON.stringify(engine.history));
     } catch (_) {
       // best effort; history only orders race contenders.
@@ -1212,6 +1229,7 @@
     sessions: new Map(),        // cid -> session, one per video on the page
     current: null,              // the session whose video fragments came last
     history: loadHistory(),
+    savedAt: 0,
     synthetic: { used: 0, disabled: false, pending: null, noRetry: 0 },
     hiddenSince: null,
     hiddenSpans: [],
@@ -1269,7 +1287,7 @@
       assigned: null,        // the host the player used first
       started: null,         // { from, to, ... }: started off the player's host (routing.pickStart)
       startChecked: false,
-      onPlayerPage: false,   // only these sessions go into what hosts carried
+      onPlayerPage: false,   // only these sessions go into the region's record
       firstVideoAt: null,    // when the player first asked for a video fragment
       lastHost: null,        // the host of the latest video request
       active: null,          // where the engine routes; null leaves the player's URLs alone
@@ -1288,8 +1306,8 @@
       failed: {},            // host -> { count, at }: failed requests (routing.failedNow)
       lost: {},
       measured: {},
-      carriedKept: false,    // what each host carried is in history (keepCarried)
       errorLog: [],          // the latest failed requests, for the report
+      trace: [],             // the latest video fragments, for the report (noteFragment)
       races: [],
       switches: [],
       stalls: 0,
@@ -1339,7 +1357,8 @@
   function hostStats(session, host) {
     if (!session.hosts[host]) {
       session.hosts[host] = {
-        est: routing.createEstimator(), requests: 0, bytes: 0, errors: [], ttfbs: []
+        est: routing.createEstimator(), requests: 0, bytes: 0, errors: [], ttfbs: [],
+        recorded: 0          // fragments in the region's record this session
       };
     }
     return session.hosts[host];
@@ -1372,6 +1391,7 @@
       key,
       kind,
       host: hostOfUrl(url),
+      bps: rep ? rep.bandwidth : 0,
       start,
       end: range && !isNaN(range.end) ? range.end : NaN,
       total: range && range.length > 0 ? range.length : NaN,
@@ -1393,7 +1413,6 @@
     if (kind === "video") {
       // Nothing to watch until a video fragment is actually requested.
       startEngine();
-      leaveCurrentFor(session);
       engine.current = session;
       session.lastVideoKey = key;
       session.lastHost = req.host;
@@ -1403,7 +1422,7 @@
       if (session.firstVideoAt === null) {
         session.firstVideoAt = req.startedAt;
         // A hover preview's small fragments measure the round trip more than
-        // the host, so only a video page's sessions go into what hosts carried.
+        // the host, so only a video page's sessions go into the region's record.
         session.onPlayerPage = isPlayerPage();
       }
       if (rep && rep.bandwidth > session.requiredBps) {
@@ -1433,10 +1452,12 @@
     if (index !== -1) {
       session.inflight.splice(index, 1);
     }
+    const now = nowMs();
     if (req.handed) {
+      // Ended stuck by a race (handTimeout): it counts at what it delivered.
+      noteFragment(req, now, req.loaded, "hung");
       return;
     }
-    const now = nowMs();
     // The player cancels fragments it no longer needs (a seek, a quality
     // change), which says nothing about the host. It also aborts a request
     // that got no first byte within its ~2 s deadline, and that one does.
@@ -1451,12 +1472,14 @@
       // An error or a timeout reports 0 bytes in its events, whatever had
       // arrived; the request's own progress says how far it got.
       const got = Math.max(loaded || 0, req.loaded || 0);
-      noteFailed(session, req.host, now, missedDeadline ? "no-first-byte"
-        : req.timedOut ? "timeout" : status ? "http-" + status : got > 0 ? "broken" : "network", {
+      const what = missedDeadline ? "no-first-byte"
+        : req.timedOut ? "timeout" : status ? "http-" + status : got > 0 ? "broken" : "network";
+      noteFailed(session, req.host, now, what, {
         ms: Math.round(now - req.startedAt),
         kb: got > 0 ? Math.round(got / 1024) : undefined,
         split: req.split || undefined
       });
+      noteFragment(req, now, got, what);
       engine.history = routing.recordFailure(engine.history, req.host, Date.now());
       if (session.active && req.host === session.active) {
         session.avoid = { host: req.host, until: now + AVOID_MS };
@@ -1474,6 +1497,7 @@
         stats.ttfbs.shift();
       }
     }
+    noteFragment(req, now, loaded, "ok");
     if (req.kind === "video") {
       if (!overlapsHidden(req.startedAt, now)) {
         stats.est.sample(now - req.startedAt, loaded);
@@ -1482,6 +1506,50 @@
         session.ends[req.key] = Math.max(session.ends[req.key] == null ? -1 : session.ends[req.key], req.end);
       }
     }
+  }
+
+  // One video fragment, finished, failed or ended stuck, into the session's
+  // trace and the region's record (routing.recordFragment). The record takes
+  // a finished fragment at the speed it was delivered and any other at 0. It
+  // takes only the first fragments from each host in a session, and only from
+  // videos the viewer watches, while visible: a hidden tab or a page being
+  // left measures the browser, not the host. The player's cancellations (a
+  // seek, a quality change) never get here.
+  function noteFragment(req, now, bytes, what) {
+    const session = req.session;
+    const size = req.total > 0 ? req.total : bytes;
+    if (req.kind !== "video" || !(size >= FRAGMENT_MIN_BYTES)) {
+      return;
+    }
+    const ms = Math.max(1, now - req.startedAt);
+    const stats = hostStats(session, req.host);
+    const counted = session.onPlayerPage && hasAudio(session) && !engine.leaving &&
+      !overlapsHidden(req.startedAt, now) && stats.recorded < routing.FRAGMENTS_PER_SESSION;
+    session.trace.push({
+      t: req.startedAt - session.firstVideoAt, host: req.host, kb: Math.round((bytes || 0) / 1024),
+      ms: Math.round(ms), what, split: !!req.split, needBps: req.bps, counted
+    });
+    if (session.trace.length > TRACE_LENGTH) {
+      session.trace.shift();
+    }
+    if (!counted) {
+      return;
+    }
+    stats.recorded += 1;
+    const mbps = what === "ok" ? (bytes || 0) * 8 / ms / 1000 : 0;
+    engine.history = routing.recordFragment(engine.history, req.host, mbps, Date.now());
+    if (now - engine.savedAt >= HISTORY_SAVE_MS) {
+      saveHistory();
+    }
+  }
+
+  // A hover preview is muted: its playurl has no audio. On a video page the
+  // recommendations beside the player preview on hover too, with 360P
+  // fragments of a few hundred KB, whose speed is mostly round trip. From
+  // Auckland, one made mirrorcosov look too slow for a 7.7 Mbps video.
+  function hasAudio(session) {
+    const reps = session.table.reps;
+    return Object.keys(reps).some(function (key) { return reps[key].kind === "audio"; });
   }
 
   // A transfer that overlapped a hidden period measured the browser's
@@ -1525,13 +1593,10 @@
   }
 
   // The first video request of a session: start it on another issued host
-  // if the region's record says the player's can't carry this video
-  // (routing.pickStart).
+  // if the region's record says the player's is too often slow for this
+  // video (routing.pickStart).
   function startOffAssigned(session, rep, url) {
     session.startChecked = true;
-    // The previous video's record has to be in before this decision, and
-    // the request is only being opened.
-    leaveCurrentFor(session);
     const assigned = hostOfUrl(url);
     const pick = routing.pickStart({
       assigned,
@@ -1546,8 +1611,8 @@
     session.assigned = assigned;
     session.active = pick.host;
     session.started = {
-      from: assigned, to: pick.host, toMbps: round1(pick.toMbps), needMbps: round1(rep.bandwidth / 1e6),
-      leftShare: Math.round(pick.leftShare * 100) / 100
+      from: assigned, to: pick.host, needMbps: round1(rep.bandwidth / 1e6),
+      fromSlow: round2(pick.fromSlow), toSlow: round2(pick.toSlow)
     };
   }
 
@@ -1714,47 +1779,6 @@
     }
   }
 
-  // What each host did in a session goes into the region's record once, when
-  // the session ends: the player moves to another video, or the page goes
-  // (routing.recordCarried). A host is on record for the session if it
-  // carried CARRIED_MIN_BYTES of video, with its rate, or if the video was on
-  // it and ended elsewhere, however little it had carried: the worse the
-  // host, the sooner it is left (mirrorcosov once delivered 0.2 MB before a
-  // race moved the video). Who moved it doesn't matter: in another session
-  // the player's own 5 s timeout ended a fragment on mirrorcosov and the
-  // player went on to Akamai by itself, with no switch of ours.
-  function keepCarried(session) {
-    if (!session || session.carriedKept || !session.onPlayerPage) {
-      return;
-    }
-    session.carriedKept = true;
-    const wall = Date.now();
-    let kept = false;
-    // The hosts the video was on: where it started, and where each switch
-    // took it. A retry sent elsewhere for a moment is not among them.
-    const onHosts = [session.started ? session.started.to : session.assigned]
-      .concat(session.switches.map(function (sw) { return sw.to; }));
-    const endedOn = session.active || session.lastHost;
-    Object.keys(session.hosts).forEach(function (host) {
-      const est = session.hosts[host].est;
-      const mbps = est.bytes() >= CARRIED_MIN_BYTES && est.ms() > 0 ? est.bytes() * 8 / est.ms() / 1000 : null;
-      const left = onHosts.indexOf(host) !== -1 && host !== endedOn;
-      if (mbps !== null || left) {
-        engine.history = routing.recordCarried(engine.history, host, { mbps, left }, wall);
-        kept = true;
-      }
-    });
-    if (kept) {
-      saveHistory();
-    }
-  }
-
-  function leaveCurrentFor(session) {
-    if (engine.current && engine.current !== session) {
-      keepCarried(engine.current);
-    }
-  }
-
   // Errors within the window, or only those before a given time.
   function recentErrors(stats, now, before) {
     return stats.errors.filter(function (t) {
@@ -1794,6 +1818,7 @@
       failed: routing.failedNow(session.failed, now),
       lost: session.lost,
       history: engine.history,
+      requiredBps: session.requiredBps,
       now: wall
     });
     let currentRate = 0;
@@ -2279,6 +2304,10 @@
 
   // ---- diagnostics --------------------------------------------------------
 
+  function round2(value) {
+    return Math.round(value * 100) / 100;
+  }
+
   function round1(value) {
     return Math.round((Number(value) || 0) * 10) / 10;
   }
@@ -2320,10 +2349,25 @@
       start: session.started || undefined,
       hosts,
       errorLog: session.errorLog.slice(),
+      trace: traceReport(session),
       issued,
       races: session.races.slice(),
       switches: session.switches.slice()
     };
+  }
+
+  // The session's latest video fragments, one row each, for replaying rules
+  // offline. host is an index into hosts.
+  function traceReport(session) {
+    const hosts = [];
+    const rows = session.trace.map(function (f) {
+      if (hosts.indexOf(f.host) === -1) {
+        hosts.push(f.host);
+      }
+      return [round1(f.t / 1000), hosts.indexOf(f.host), f.kb, f.ms, f.what, f.split ? 1 : 0,
+        round1((f.needBps || 0) / 1e6), f.counted ? 1 : 0];
+    });
+    return { fields: "s,host,kb,ms,what,split,needMbps,counted", hosts, fragments: rows };
   }
 
   function buildDiagnostics() {
@@ -2367,24 +2411,29 @@
   function regionReport() {
     const wall = Date.now();
     const history = engine.history || { hosts: {} };
+    const needBps = engine.current ? engine.current.requiredBps : 0;
     const hosts = {};
     Object.keys(history.hosts || {}).forEach(function (host) {
       const rec = history.hosts[host] || {};
       const until = routing.setAsideUntil(history, host);
-      const carried = routing.carriedRate(history, host, wall);
+      const frag = routing.fragmentStats(history, host, needBps, wall);
       hosts[host] = {
         mbps: rec.n > 0 ? round1(rec.mbps) : null,
         samples: round1(rec.n || 0),
-        carriedMbps: carried ? round1(carried.mbps) : null,
-        carriedSessions: carried ? round1(carried.sessions) : 0,
-        leftForSlowness: carried ? round1(carried.left) : 0,
+        fragments: frag ? round1(frag.weight) : 0,
+        medianMbps: frag ? round1(frag.medianMbps) : null,
+        slowShare: frag && frag.slowShare !== null ? round2(frag.slowShare) : null,
         setAsideUntil: until > wall ? new Date(until).toISOString() : null,
         failStreak: rec.streak || 0,
+        // Any failed request; within the hour it puts the host last in races.
+        failedAt: rec.lastFailAt ? new Date(rec.lastFailAt).toISOString() : null,
         lastFailure: rec.lastKind || null
       };
     });
     const check = history.lastCheck;
     return {
+      // The rate slowShare is judged against: the current video's.
+      slowForMbps: round1(needBps / 1e6),
       checkedAt: history.surveyedAt ? new Date(history.surveyedAt).toISOString() : null,
       lastCheck: check && typeof check === "object" ? {
         at: new Date(check.at).toISOString(),
@@ -3010,7 +3059,7 @@
     if (typeof root.addEventListener === "function") {
       root.addEventListener("pagehide", function () {
         engine.leaving = true;
-        keepCarried(engine.current);
+        saveHistory();
       });
     }
     ensurePlayerObserver();

@@ -184,19 +184,20 @@ The first real fragment decides. A race starts if it has no first byte after 1 s
 
 There is no probe at page load and no stored ranking.
 
-**Starting from the region's record.** From some regions, the host the player is sent to can't carry the video, session after session. In the Auckland reports, the video was moved off `mirrorcosov` for being slow in every session, after 3 to 24 s and often a stall. The first race usually didn't help. It fetched 768 KB of a range Akamai hadn't cached and took 741 ms, which isn't the margin a switch needs over 6.8 Mbps. The next race waited out the 15 s cooldown.
+**Starting from the region's record.** From some regions, the host the player is sent to can't carry the video, session after session. From Auckland, the player is sent to `mirrorcosov` in most sessions. It delivers 8 to 19 Mbps with a 330 ms first byte: enough for a 6.6 Mbps video, too little for anything over about 10 Mbps. For those, the video was moved off it in every session, after 3 to 24 s and often a stall. The first race usually didn't help. It fetched 768 KB of a range Akamai hadn't cached and took 741 ms, which isn't the margin a switch needs over 6.8 Mbps. The next race waited out the 15 s cooldown.
 
-So the first video request of a session can go to another host straight away (`routing.pickStart`). That happens when both of these hold:
-- **The video keeps being moved off the player's host.** In at least half of its recent sessions, the video was on it and ended on another host. Who moved it doesn't matter: a switch of ours, or the player's own failover after its 5 s timeout. Its record must cover at least two sessions within about three days (a decayed weight of 1.5; see [History](#history)).
-- **Another host can carry it.** It is a host Bilibili issued for the representation, and it isn't set aside for the region. It has carried at least 1.2× this video's rate, the margin a shortfall race uses, in at least one session within about three days. And it isn't moved off that often itself.
+So the first video request of a session can go to another host straight away (`routing.pickStart`). The decision reads the region's fragment record (see [History](#history)) against this video's rate. A fragment is *slow for the video* if it arrived at under 1.2× the video's rate, the margin a shortfall race uses. The session starts on another host Bilibili issued for the representation when all of these hold:
+- the player's host was slow for the video in at least a quarter of its recorded fragments;
+- the other host was slow for it in at most half as many, and it isn't set aside for the region;
+- both records hold at least 10 fragments, about two sessions' worth within about three days.
 
-Being moved off is the signal, not an average rate. `mirrorcosov` from Auckland is uneven. In one session it was left at 19.4 Mbps, for a video needing 17.5, and in the next at 3.8 Mbps, for a video needing 9.8. An average of those two said it was enough for the second video, and it wasn't.
+The record is in fragments, so the choice depends on the video. A host too slow for 4K may keep up with 720P, and the same record answers both. Who sent a request to a host doesn't matter: the player's first choice, its own failover after a timeout, a switch or a retry of ours. Each fragment counts for the host that served it, at the speed it was delivered.
 
 Some things are deliberately not used:
 - **Race numbers.** A race measures a round trip more than a throughput, and would favor a near edge over a far host that carries well.
 - **Pool mirrors.** An issued URL is Bilibili's own, so the first request can't be refused for a borrowed signature. Pool mirrors still come in through races.
 
-The first-fragment check applies to the chosen host as to any other. Once the player's host stops getting sessions, its record fades with the three-day half-life. Within a few days it gets a session again, and the record is measured afresh.
+The first-fragment check applies to the chosen host as to any other: in one Auckland session Akamai started cold at 2.1 Mbps, and a race moved the video to `mirrorcosov` within seconds, with no stall. Once the player's host stops getting sessions, its record fades with the three-day half-life. Within about two days it holds under 10 fragments, a session starts on it again, and it is measured afresh.
 
 This is not counted as a switch. The report has it as `session.start`, and the panel says 已选用以往更快的 … (Started on …, faster here).
 
@@ -221,7 +222,14 @@ A failed host used to sit out the rest of the session. In one Auckland session, 
 
 A host resting after a lost race only fills a slot that nobody else can. Once the pool is set aside, the one or two hosts left may all be resting, and a race with no contenders leaves the video on a failing host. In an Auckland session, that host was Akamai: three races ran with no contenders. Meanwhile Ali, the only mainland mirror that could carry the video, sat out its rest; it later carried the video at 39 Mbps.
 
-The fastest contender in a race that changed nothing lost to nobody, only to the switch margin, so it doesn't rest. An overseas edge is slow on its first request for a file it hasn't cached and fast once it has. The other issued host (`mirrorakam` or `mirrorcosov`) is always one of them until it has carried at least 128 KB in this session, since it is the player's own alternative and is sometimes the best. A host with no history counts as the lower median of the measured ones, so it never outranks a host already measured as good, and hosts that failed within the hour go last. One challenger in five is drawn at random from the rest, so history keeps learning.
+A host whose fragments have kept up with this video (slow for it in under a quarter of at least four recorded fragments) doesn't rest after losing a race either. A race fetches 768 KB on a fresh connection and mostly measures the round trip. From Auckland, `mirrorali` is far (400 ms to the first byte) and lost race after race, still downloading when a near host finished. Each loss benched it for a minute, and races went to mainland mirrors that deliver 2 to 5 Mbps from there, while `mirrorali` carried 4K video at 27 to 50 Mbps.
+
+The fastest contender in a race that changed nothing lost to nobody, only to the switch margin, so it doesn't rest. An overseas edge is slow on its first request for a file it hasn't cached and fast once it has. The other issued host (`mirrorakam` or `mirrorcosov`) is always one of them until it has carried at least 128 KB in this session, since it is the player's own alternative and is sometimes the best. The rest are ordered by the region's record, read against this video's rate:
+1. Hosts whose fragments kept up with the video, the least often slow first.
+2. Hosts without such a record, by race average. A host with no race average counts as the lower median of the measured ones, so it never outranks a host already measured as good.
+3. Hosts whose fragments were too often slow for the video.
+
+Hosts that failed within the hour go last. One challenger in five is drawn at random from the rest, so history keeps learning.
 
 Before any history exists every host ties. Ties go first to the hosts Bilibili issued, then to mainland mirrors. Bilibili assigns its overseas edges per region, so the ones it issued carry that region's traffic. The overseas mirrors it did not issue see little of it and are cold, while a mainland mirror sits next to origin and holds every file. That is a statement about Bilibili's assignment, not about where the viewer is.
 
@@ -255,15 +263,14 @@ A request that fails on the active host is routed away from it on retry, to the 
 
 History is kept per region (by time zone), in `localStorage` under `biliAccelerator.hosts.v1.`. For each host it holds:
 - **The race average.** An average of race results, and of the rate a host was delivering when a switch left it. It has a three-day half-life and a sample count.
-- **What the host did in sessions** (`carried`), written once per session when the player moves to another video or the page goes away, with the same half-life:
-  - `mbps` and `n`: what the host carried. This is the session's video bytes from the host over the time their fragments took, first byte included. It counts only for sessions in which the host carried at least 4 MB, as much as a shortfall race acts on.
-  - `sessions`: the sessions the host played in, counting any session in which it carried 4 MB or the video was on it and ended elsewhere.
-  - `left`: the sessions in which the video was on it (where it started, or where a switch took it) and ended on another host. A retry sent elsewhere for a moment doesn't count. The worse the host, the sooner that happens: `mirrorcosov` once delivered 0.2 MB before a race moved the video, and that session counts.
+- **What the host delivered** (`delivered`). Each video fragment the player fetched is one sample, at its bytes over the time from sending the request to its end, first byte included. A fragment the player didn't get (it failed, timed out or was ended stuck) counts as 0, whatever had arrived: the player throws those bytes away and asks again. From Auckland, a `mirrorcosov` fragment timed out with 8.8 MB in, which by its bytes read as 14.5 Mbps, fast enough for the 10.2 Mbps video it stalled. Samples are counted in half-octave buckets (under 1 Mbps, 1–1.41, 1.41–2, … 128 and over), with the same half-life. Only a session's first 8 fragments from each host go in. A cold cache shows there, and every session weighs the same however long it plays. Fragments under 128 KB (init and index segments), the player's own cancellations, fragments that overlapped a hidden tab, a page being left, and hover previews don't count. A preview is muted, so a session whose playurl has no audio is a preview. That covers the recommendations beside the player on a video page, which preview on hover too: their 360P fragments of a few hundred KB are mostly round trip, and one made `mirrorcosov` look too slow for a 7.7 Mbps video. Races don't either. The record is saved at most every 10 s while a video plays, and when the page goes.
 - **The last failure.** The time and kind of the host's last failure.
 
 The two rates differ a lot for a far host. From Auckland, `mirrorali` averaged 8.3 Mbps in races, which fetch 768 KB on a fresh connection, behind a 400 ms first byte. It then carried a 4K video at 50 Mbps, fetching 7–14 MB fragments in two halves.
 
-The race average orders challengers. The session record is used only to choose where a session starts (see [Initial selection](#initial-selection)). Neither ever replaces a host mid-session without a race, and a host with no history still gets tried (see [Choosing](#choosing-the-next-host)).
+The fragment record decides where a session starts (see [Initial selection](#initial-selection)) and comes first in ordering challengers. The race average orders the hosts without a fragment record. Neither ever replaces a host mid-session without a race, and a host with no history still gets tried (see [Choosing](#choosing-the-next-host)).
+
+Test builds 6 to 12 kept a different record per session (`carried`): what each host carried, and how many sessions had the video moved off it. Test build 13 kept this record as `frag`, taking a failed fragment at what had arrived, and hover previews too. Nothing reads either now, and the page drops both when it loads the record. Why it was replaced is under [Decisions](#decisions).
 
 ### Hosts set aside per region
 
@@ -307,9 +314,11 @@ In the first Auckland test, four mainland mirrors failed within 1.8 s of the che
 the engine fetches 64 KB of the current file from each pool mirror that is neither issued nor set aside, all at once. That is seven requests, under 0.5 MB in total. The check measures reach, not rate: 64 KB is mostly round trip, so no speed sample is kept, and races still decide between the hosts that answered.
 
 The report's `regionMemory` block lists, for each host:
-- its history rate and sample count;
+- its race average and sample count;
+- its fragment record: the fragments counted (`fragments`, decayed), their median speed, and the share that was slow for the current video (`slowShare`, judged against `slowForMbps`);
 - when its rest ends;
-- its failure streak and the kind of its last failure.
+- its failure streak and the kind of its last failure;
+- when any request to it last failed (`failedAt`). Within the hour, that puts it last among race challengers.
 
 It also lists the outcomes of the last check, and whether it was interrupted. A race contender marked `unfinished` was still running when another host won. It counts as neither a success nor a failure.
 
@@ -367,14 +376,14 @@ Removed from the auto path: `scheduleProbe` and `probeHost`, the `biliAccelerato
 
 ### Diagnostics and panel
 
-The report gains a `session` block that carries no URL beyond a bare host: the issued hosts per representation, the required rate, per host the requests, bytes, goodput and median first-byte time, every race (contenders, bytes, times, and the switch or retry it led to) and every switch (from, to, trigger, the rate it left). It also has `start`, set when the session started off the player's host. It has the other host's carried rate and the share of the player's host's sessions that ended with the video moved off it (`leftShare`). It also has `errorLog`, the last 12 failed requests. Each entry has its host, time, how long the request ran, the KB that had arrived, and how it failed:
+The report gains a `session` block that carries no URL beyond a bare host: the issued hosts per representation, the required rate, per host the requests, bytes, goodput and median first-byte time, every race (contenders, bytes, times, and the switch or retry it led to) and every switch (from, to, trigger, the rate it left). It also has `start`, set when the session started off the player's host: both hosts, the video's rate, and the share of each host's recorded fragments that were slow for it (`fromSlow`, `toSlow`). It has `trace`, the session's last 80 video fragments, one row each: seconds since the first, host (an index into `hosts`), KB, ms, outcome (`ok` or one of the failure kinds below), whether it was split, the representation's rate, and whether it went into the region's record. `node scripts/replay-reports.mjs <folder>` replays saved reports through the record and shows, per session, where the start rule would have started it. It also has `errorLog`, the last 12 failed requests. Each entry has its host, time, how long the request ran, the KB that had arrived, and how it failed:
 - `no-first-byte`: the player's deadline passed with nothing received.
 - `timeout`: the player's own total timeout.
 - `http-<status>`.
 - `network`: an error with nothing received.
 - `broken`: an error after some bytes.
 - `hung`: a stuck fragment that the engine ended, with the fragment retried elsewhere.
-- `race-<outcome>`. Entries for fragments fetched in halves are marked `split`. Per host, `regionMemory` adds `carriedMbps`, `carriedSessions` and `leftForSlowness`. The synthetic-timeout counters sit beside the block.
+- `race-<outcome>`. Entries for fragments fetched in halves are marked `split`. The synthetic-timeout counters sit beside the block.
 
 The panel says what was measured and what was done:
 
@@ -431,8 +440,13 @@ The maintainer delegated these on 2026-09-27. Each follows from the measurements
 1. **`mode` is ignored under auto and its row hidden; fixed selection keeps it.** Force plus auto was the configuration that did the most damage in the field report, and its purpose, getting off a mediocre assigned host, is what the engine now does with evidence. A saved `force` stays in storage and applies again under fixed selection, where "send everything to this server" is a meaningful request. The row is renamed 适用范围 with options 仅 P2P/PCDN 节点 and 所有视频请求, which is what it means there.
 2. **The boost button is replaced by 测试其他线路.** A viewer who sees stutter should have something to press that acts now and shows a result. The old button silently saved a permanent setting and reloaded the page, losing the playback position. The new one runs one race under the same rule as an automatic race, saves nothing, and appears only after a stall or when the server measures short. Manual tests are spaced ten seconds apart.
 3. **Synthetic timeouts are on, with a self-check.** They are verified on the real player in Chromium, and nothing in them is browser-specific beyond `abort()`. Because Safari is unverified, the page watches for the player's retry of the same range within 3 s after each one; if it doesn't come, synthetic timeouts are switched off for the page and the report records it. The worst case is one missed retry per page, after which switches apply to later requests only. Only a first attempt of a range is ever ended this way.
-4. **No history-driven race on the first fragment, for now.** The first-fragment check already catches a cold host within about a second, so the gain would be about a second on some starts, paid for with a race before there is any evidence. It can be added once field reports show startup is where time is lost. Host history is still kept; it orders challengers. *Revisited 2026-12-03:* the Auckland reports show startup is where time is lost. Every session started on a host the video was then moved off, and lost up to 24 s and a stall at the start. There is still no race at the first fragment. A session starts on the other issued host when the player's host keeps being left and the other one has carried enough (see [Initial selection](#initial-selection)).
+4. **No history-driven race on the first fragment, for now.** The first-fragment check already catches a cold host within about a second, so the gain would be about a second on some starts, paid for with a race before there is any evidence. It can be added once field reports show startup is where time is lost. Host history is still kept; it orders challengers. *Revisited 2026-12-03:* the Auckland reports show startup is where time is lost. Every session started on a host the video was then moved off, and lost up to 24 s and a stall at the start. There is still no race at the first fragment. A session starts on the other issued host when the region's fragment record says the player's host is too often slow for this video and the other isn't (see [Initial selection](#initial-selection)).
 5. **`rewriteAkamai` has no effect under auto and its row is hidden there.** The Akamai URL Bilibili issues is one of the two assigned hosts and was the fastest host for one cold video; rewriting it away, as the field report's config did, removed a good candidate. It keeps its meaning under fixed selection.
+6. **The region's record is what hosts delivered, not what happened to the video.** *2026-12-03.* Test builds 6 to 12 kept, per host, how many sessions had the video moved off it, and started elsewhere when that was half or more. Four builds in a row each found another way a video moves, and each one broke the count:
+   - the player's own failover after its 5 s timeout, with no switch of ours;
+   - the other issued host, fetching a few fragments after a timeout in sessions it didn't start;
+   - a record from an earlier build, read under the new meaning.
+   A count of outcomes depends on everything that can move a video: the player, switches, retries, detours and the start rule itself. A fragment's speed depends on none of them. It also answers per video: one record says whether a host keeps up with 720P and whether it keeps up with 4K. A changed meaning gets a new field name; an old field is dropped, never reread. Rules are checked against every field pattern so far (`test/region-scenarios.test.js`) and against saved reports (`scripts/replay-reports.mjs`) before a test build goes out.
 
 ## Implementation notes
 

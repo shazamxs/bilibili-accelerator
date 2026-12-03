@@ -68,11 +68,22 @@
   const FAILED_REST_MS = 2 * 60 * 1000;
   const FAILED_REST_MAX_MS = 16 * 60 * 1000;
 
-  // Starting a session off the player's host (pickStart). The counts are
-  // decayed weights: 1.5 is two sessions within about three days, 0.5 one.
-  const START_MIN_SESSIONS = 1.5;
-  const START_MIN_RATED = 0.5;
-  const START_LEFT_SHARE = 0.5;
+  // The region's record of what each host delivered (recordFragment). Each
+  // video fragment the player fetched is one sample, its speed counted in a
+  // half-octave bucket: under 1 Mbps, 1 to 1.41, 1.41 to 2, ... 128 and over.
+  const FRAGMENT_BUCKETS = 16;
+  // Only a session's first fragments from each host go in. A cold cache shows
+  // there, and every session weighs the same however long it plays.
+  const FRAGMENTS_PER_SESSION = 8;
+  // Counts are decayed weights. A host is known with half a session's worth
+  // of fragments; a session starts off the player's host only with about two
+  // sessions' worth on both hosts.
+  const KNOWN_FRAGMENTS = 4;
+  const START_MIN_FRAGMENTS = 10;
+  // A fragment is slow for a video when it arrived at under
+  // SHORTFALL_RATE_FACTOR times the video's rate. A host that was slow for
+  // the video in under a quarter of its fragments keeps up with it.
+  const KEEPS_UP_SLOW_SHARE = 0.25;
 
   const HISTORY_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
   const RECENT_FAILURE_MS = 60 * 60 * 1000;
@@ -418,9 +429,18 @@
 
   // Two hosts to race against the current one. The other issued host comes
   // first until it has been measured this session: it is the player's own
-  // alternative and sometimes the best. The rest go by history, with unknown
-  // hosts scored as ordinary so they still get tried, and one pick in five
-  // drawn at random so history keeps learning.
+  // alternative and sometimes the best. The rest go by the region's record.
+  // First come the hosts whose fragments have kept up with this video
+  // (fragmentStats), the least often slow first. Then the hosts without such
+  // a record, by race average, with unknown hosts scored as ordinary so they
+  // still get tried. Then the hosts whose fragments were too often slow. One
+  // pick in five is drawn at random so the record keeps learning.
+  //
+  // A race fetches 768 KB on a fresh connection and mostly measures the round
+  // trip. From Auckland, mirrorali is far (400 ms to the first byte) and lost
+  // race after race, still downloading when a near host finished, while it
+  // carried 4K video at 27 to 50 Mbps. So a host that keeps up with the video
+  // doesn't sit out for losing a race.
   //
   // Ties, which is every host before any history exists, go first to the
   // hosts Bilibili issued, then to mainland mirrors. Bilibili assigns its
@@ -431,7 +451,7 @@
   // Hosts set aside for the region (isSetAside) are left out, except the ones
   // Bilibili issued for this video: those are the player's own URLs.
   //   input: { candidates, current, issued, measured, failed, lost, history,
-  //            now, random }
+  //            requiredBps, now, random }
   function pickChallengers(input) {
     const i = input || {};
     const now = i.now || 0;
@@ -440,11 +460,22 @@
     const lost = i.lost || {};
     const measured = i.measured || {};
     const issued = i.issued || [];
+    const record = {};
+    (i.candidates || []).forEach(function (h) {
+      const s = fragmentStats(i.history, h, i.requiredBps, now);
+      record[h] = s && s.weight >= KNOWN_FRAGMENTS && s.slowShare !== null ? s : null;
+    });
+    // 0 keeps up with this video, 1 no record, 2 too often slow for it.
+    const tier = function (h) {
+      return !record[h] ? 1 : record[h].slowShare < KEEPS_UP_SLOW_SHARE ? 0 : 2;
+    };
     const usable = function (h) {
       return h && h !== i.current && !(failed[h] >= ERROR_LIMIT) &&
         !(issued.indexOf(h) === -1 && isSetAside(i.history, h, now));
     };
-    const resting = function (h) { return !!(lost[h] && now - lost[h] < LOST_RACE_REST_MS); };
+    const resting = function (h) {
+      return !!(lost[h] && now - lost[h] < LOST_RACE_REST_MS) && tier(h) !== 0;
+    };
     const pool = (i.candidates || []).filter(function (h) { return usable(h) && !resting(h); });
     // A host resting after a lost race is a second choice, not out of the
     // running: when nobody else is left, racing it again beats not racing.
@@ -470,8 +501,9 @@
     const overseas = function (h) { return describeHost(h).region === "overseas" ? 1 : 0; };
     // Hosts that failed within the hour go last, whatever they scored before.
     const ordered = pool.slice().sort(function (a, b) {
-      return (failedLately(a) - failedLately(b)) || (score(b) - score(a)) ||
-        (notIssued(a) - notIssued(b)) || (overseas(a) - overseas(b));
+      return (failedLately(a) - failedLately(b)) || (tier(a) - tier(b)) ||
+        (tier(a) === 0 ? record[a].slowShare - record[b].slowShare : 0) ||
+        (score(b) - score(a)) || (notIssued(a) - notIssued(b)) || (overseas(a) - overseas(b));
     });
     const picks = [];
     issued.forEach(function (h) {
@@ -563,92 +595,138 @@
     return h;
   }
 
-  // What each host did in the sessions it played in, per region, with the
-  // same three-day half-life as race samples:
-  //   mbps, n    what it carried: a session's video bytes from it over the
-  //              time its fragments took, first byte included, for sessions
-  //              in which it carried at least a few MB. Races fetch 768 KB on
-  //              a fresh connection, which mostly measures the round trip:
-  //              from Auckland, mirrorali raced at about 8 Mbps and then
-  //              carried a 4K video at 50.
-  //   sessions   the sessions it played in
-  //   left       of those, the ones in which the video was on it and ended
-  //              on another host
-  //   outcome: { mbps (or null), left }
-  function recordCarried(history, host, outcome, now) {
+  // What each host delivered to the player, per region: one sample per video
+  // fragment, whoever sent the request there and why (the player's first
+  // choice, its own failover after a timeout, a switch or a retry of ours).
+  // The speed is the fragment's bytes over the time from sending the request
+  // to its end, first byte included. A fragment the player didn't get (it
+  // failed, timed out or was ended stuck) counts as 0: the player throws away
+  // what arrived and asks again. From Auckland, a mirrorcosov fragment timed
+  // out with 8.8 MB in, which by its bytes read as 14.5 Mbps, fast enough for
+  // the 10.2 Mbps video it stalled. Kept apart from race samples, which fetch
+  // 768 KB on a fresh connection and mostly measure the round trip. Same
+  // three-day half-life.
+  // A fragment's speed doesn't depend on who moved the video, which a count
+  // of sessions it was moved off did (docs/vod-routing.md, Decisions).
+  function recordFragment(history, host, mbps, now) {
     const h = history && typeof history === "object" ? history : {};
     h.hosts = h.hosts || {};
     const rec = h.hosts[host] || { mbps: 0, n: 0, at: now };
-    const prev = rec.carried || {};
-    const decay = Math.pow(0.5, Math.max(0, now - (prev.at || now)) / HISTORY_HALF_LIFE_MS);
-    const n = (prev.n || 0) * decay;
-    const rated = outcome.mbps > 0;
-    rec.carried = {
-      mbps: rated ? ((prev.mbps || 0) * n + outcome.mbps) / (n + 1) : prev.mbps || 0,
-      n: rated ? n + 1 : n,
-      // Records from before sessions were counted have no left count either.
-      sessions: (prev.sessions || 0) * decay + 1,
-      left: (prev.left || 0) * decay + (outcome.left ? 1 : 0),
-      at: now
-    };
+    const prev = rec.delivered && Array.isArray(rec.delivered.w) && rec.delivered.w.length === FRAGMENT_BUCKETS ? rec.delivered : null;
+    const decay = prev ? Math.pow(0.5, Math.max(0, now - prev.at) / HISTORY_HALF_LIFE_MS) : 0;
+    const w = [];
+    for (let b = 0; b < FRAGMENT_BUCKETS; b += 1) {
+      w.push(prev ? prev.w[b] * decay : 0);
+    }
+    w[bucketOf(mbps)] += 1;
+    rec.delivered = { w: w.map(function (x) { return Math.round(x * 1000) / 1000; }), at: now };
     h.hosts[host] = rec;
     return h;
   }
 
-  // The record above with its counts decayed to now, or null.
-  function carriedRate(history, host, now) {
-    const c = history && history.hosts && history.hosts[host] && history.hosts[host].carried;
-    if (!c) {
+  function bucketOf(mbps) {
+    return mbps >= 1 ? Math.min(FRAGMENT_BUCKETS - 1, 1 + Math.floor(2 * Math.log2(mbps) + 1e-9)) : 0;
+  }
+
+  // Bucket b holds speeds from bucketFloor(b) to bucketFloor(b + 1).
+  function bucketFloor(b) {
+    return b <= 0 ? 0 : Math.pow(2, (b - 1) / 2);
+  }
+
+  // The part of bucket b below mbps, reading the bucket as spread evenly over
+  // its log range (the first, under 1 Mbps, evenly over its range).
+  function partBelow(b, mbps) {
+    const lo = bucketFloor(b);
+    if (b === FRAGMENT_BUCKETS - 1) {
+      return 0;
+    }
+    const hi = bucketFloor(b + 1);
+    if (mbps >= hi) {
+      return 1;
+    }
+    if (mbps <= lo) {
+      return 0;
+    }
+    return b === 0 ? mbps / hi : 2 * Math.log2(mbps / lo);
+  }
+
+  // The speed below which a share q of the record lies.
+  function quantile(w, total, q) {
+    let below = 0;
+    for (let b = 0; b < w.length; b += 1) {
+      if (w[b] > 0 && below + w[b] >= q * total) {
+        const part = (q * total - below) / w[b];
+        if (b === 0) {
+          return part;
+        }
+        return b === FRAGMENT_BUCKETS - 1 ? bucketFloor(b) : bucketFloor(b) * Math.pow(2, part / 2);
+      }
+      below += w[b];
+    }
+    return bucketFloor(FRAGMENT_BUCKETS - 1);
+  }
+
+  // A host's fragment record now: its decayed weight, the share of its
+  // fragments that were slow for a video needing needBps (null without a
+  // rate), and its median speed. null when there is no record.
+  function fragmentStats(history, host, needBps, now) {
+    const f = history && history.hosts && history.hosts[host] && history.hosts[host].delivered;
+    if (!f || !Array.isArray(f.w) || f.w.length !== FRAGMENT_BUCKETS) {
       return null;
     }
-    const decay = Math.pow(0.5, Math.max(0, (now || c.at) - c.at) / HISTORY_HALF_LIFE_MS);
+    const total = f.w.reduce(function (a, x) { return a + x; }, 0);
+    if (!(total > 0)) {
+      return null;
+    }
+    let slowShare = null;
+    if (needBps > 0) {
+      const slowBelow = SHORTFALL_RATE_FACTOR * needBps / 1e6;
+      let below = 0;
+      for (let b = 0; b < FRAGMENT_BUCKETS; b += 1) {
+        below += f.w[b] * partBelow(b, slowBelow);
+      }
+      slowShare = below / total;
+    }
     return {
-      mbps: c.n > 0 ? c.mbps : null,
-      n: (c.n || 0) * decay,
-      sessions: (c.sessions || 0) * decay,
-      left: (c.left || 0) * decay
+      weight: total * Math.pow(0.5, Math.max(0, (now || f.at) - f.at) / HISTORY_HALF_LIFE_MS),
+      slowShare,
+      medianMbps: quantile(f.w, total, 0.5)
     };
   }
 
-  function leftOften(c) {
-    return !!c && c.sessions >= START_MIN_SESSIONS && c.left / c.sessions >= START_LEFT_SHARE;
-  }
-
-  // A session starts on the host the player was sent to, Bilibili's choice
-  // for the region, and the first-fragment check moves it if it is slow.
-  // From some regions that host can't carry the video, session after
-  // session: from Auckland, mirrorcosov was moved off for being slow in
-  // every session in the field reports, after 3 to 24 s and often a stall.
-  // So when the video ended elsewhere in at least half of the player's
-  // host's recent sessions (two at least), the session starts on the other host
-  // Bilibili issued for it, if that one has carried at least 1.2 times what
-  // this video needs and isn't left that often itself.
+  // A session starts on the host the player was sent to, and the
+  // first-fragment check and races move it if it is slow. From Auckland, the
+  // player is sent to mirrorcosov in most sessions, which carries 8 to 19
+  // Mbps: enough for a 6.6 Mbps video, too little for anything over about
+  // 10, where the video was moved off it in every session, often after a
+  // stall. So a session starts on the other host Bilibili issued for it when
+  // the region's record says, for this video's rate:
+  //   - the player's host was slow in at least a quarter of its fragments;
+  //   - the other host was slow in at most half as many;
+  //   - both records hold about two sessions' worth of fragments.
+  // The record is in fragments, so the choice depends on the video: a host
+  // too slow for 4K may be fine for 720P.
   //
   // Only issued hosts: their URLs are Bilibili's own, so the first request
-  // can't be refused for a borrowed signature, and pool mirrors still come
-  // in through races. Being moved off is the signal rather than an average
-  // rate, because mirrorcosov is uneven: it was left at 19 Mbps for a video
-  // needing 17.5, then at 3.8 for one needing 9.8. The first-fragment check
-  // applies to the host chosen as to any other. Once the player's host stops
-  // getting sessions its record fades, and within a few days it gets one
-  // again.
+  // can't be refused for a borrowed signature; pool mirrors come in through
+  // races. Once the player's host stops getting sessions its record fades,
+  // and within a few days it starts one again and is measured afresh.
   //   input: { assigned, issued, requiredBps, history, now }
-  //   returns { host, toMbps, leftShare } or null
+  //   returns { host, fromSlow, toSlow } or null
   function pickStart(input) {
     const i = input || {};
-    const need = (i.requiredBps || 0) / 1e6;
-    const from = carriedRate(i.history, i.assigned, i.now);
-    if (!(need > 0) || !leftOften(from)) {
+    const from = fragmentStats(i.history, i.assigned, i.requiredBps, i.now);
+    if (!(i.requiredBps > 0) || !from || from.weight < START_MIN_FRAGMENTS ||
+        from.slowShare < KEEPS_UP_SLOW_SHARE) {
       return null;
     }
     let best = null;
     (i.issued || []).forEach(function (h) {
-      const c = carriedRate(i.history, h, i.now);
-      if (h === i.assigned || isSetAside(i.history, h, i.now) || !c || c.n < START_MIN_RATED || leftOften(c)) {
-        return;
-      }
-      if (c.mbps >= SHORTFALL_RATE_FACTOR * need && (!best || c.mbps > best.toMbps)) {
-        best = { host: h, toMbps: c.mbps, leftShare: from.left / from.sessions };
+      const s = h === i.assigned || isSetAside(i.history, h, i.now) ? null
+        : fragmentStats(i.history, h, i.requiredBps, i.now);
+      if (s && s.weight >= START_MIN_FRAGMENTS && s.slowShare <= from.slowShare / 2 &&
+          (!best || s.slowShare < best.toSlow)) {
+        best = { host: h, fromSlow: from.slowShare, toSlow: s.slowShare };
       }
     });
     return best;
@@ -766,6 +844,7 @@
     RACE_TIMEOUT_MS,
     MAX_SWITCHES,
     ERROR_WINDOW_MS,
+    FRAGMENTS_PER_SESSION,
     SHORTFALL_RATE_FACTOR,
     SWITCH_GAIN,
     AUDIO_ID_RE,
@@ -792,8 +871,8 @@
     isSetAside,
     setAsideUntil,
     recordSample,
-    recordCarried,
-    carriedRate,
+    recordFragment,
+    fragmentStats,
     recordFailure,
     fetchOutcome,
     recordOutcome,

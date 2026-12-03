@@ -406,79 +406,104 @@ test("surveyTargets lists the pool mirrors a swap can reach, minus issued and se
     "once the rest is over, the host is checked again");
 });
 
-// ---- the starting host -------------------------------------------------------
+// ---- the region's fragment record and the starting host --------------------
 
 const DAY = 24 * HOUR;
-const carried = (mbps, n, sessions, left, at) => ({ mbps, n, sessions, left, at });
-// As from Auckland: the video was moved off mirrorcosov in every session;
-// Akamai carried 30 Mbps and was moved off in one session of five.
-function aucklandHistory(now) {
-  return {
-    hosts: {
-      [COSOV]: { mbps: 6, n: 40, at: now, carried: carried(9, 2, 3, 3, now) },
-      [AKAM]: { mbps: 38, n: 40, at: now, carried: carried(30, 5, 5, 1, now) },
-      [ALI]: { mbps: 8.5, n: 35, at: now, carried: carried(50, 2, 2, 0, now) }
-    }
-  };
+// A record of fragments at these speeds (Mbps), all at time `at`.
+function fragments(history, host, speeds, at) {
+  return speeds.reduce((h, mbps) => routing.recordFragment(h, host, mbps, at), history || {});
 }
-const startFrom = (over) => routing.pickStart(Object.assign({
-  assigned: COSOV, issued: [COSOV, AKAM], requiredBps: 15.6e6, history: aucklandHistory(10 * DAY), now: 10 * DAY
-}, over));
+const slow = (h, host, needMbps, now) => routing.fragmentStats(h, host, needMbps * 1e6, now).slowShare;
 
-test("a session starts on the other issued host when the video was moved off the player's host in most sessions", () => {
-  assert.deepEqual(startFrom({}), { host: AKAM, toMbps: 30, leftShare: 1 });
-  // Its average doesn't matter: mirrorcosov was left at 19 Mbps for one
-  // video and at 3.8 for the next.
-  const h = aucklandHistory(10 * DAY);
-  h.hosts[COSOV].carried.mbps = 20;
-  assert.equal(startFrom({ history: h, requiredBps: 9.8e6 }).host, AKAM);
+test("each fragment goes into its host's record at the speed it was delivered, and the record fades", () => {
+  const now = 10 * DAY;
+  let h = fragments({}, COSOV, [0, 3, 5, 8, 10, 12, 14, 18], now);
+  const s = routing.fragmentStats(h, COSOV, 10e6, now);
+  assert.equal(s.weight, 8);
+  // Slow for a 10 Mbps video means under 12 Mbps: 0, 3, 5, 8, 10 and a part
+  // of the 11.3 to 16 bucket (12 and 14).
+  assert.ok(s.slowShare > 5 / 8 && s.slowShare < 6 / 8, String(s.slowShare));
+  assert.ok(s.medianMbps >= 8 && s.medianMbps <= 11.4, String(s.medianMbps));
+  assert.equal(slow(h, COSOV, 1, now), 1 / 8, "only the fragment that delivered nothing is under 1.2 Mbps");
+  assert.equal(slow(h, COSOV, 20, now), 1, "all of them are under 24 Mbps");
+  assert.equal(routing.fragmentStats(h, COSOV, 10e6, now + 3 * DAY).weight, 4, "three days halve the weight");
+  assert.equal(routing.fragmentStats(h, COSOV, 0, now).slowShare, null, "no rate, no verdict");
+  h = routing.recordFragment(h, COSOV, 40, now + 3 * DAY);
+  assert.equal(routing.fragmentStats(h, COSOV, 10e6, now + 3 * DAY).weight, 5);
+  assert.equal(routing.fragmentStats(h, AKAM, 10e6, now), null);
+  assert.equal(h.hosts[COSOV].n, 0, "race samples are kept apart");
 });
 
-test("the player's host keeps the start when it was left in fewer than half its sessions, or in too few", () => {
-  const h = aucklandHistory(10 * DAY);
-  h.hosts[COSOV].carried = carried(9, 2, 4, 1, 10 * DAY);
-  assert.equal(startFrom({ history: h }), null, "one session in four");
-  h.hosts[COSOV].carried = carried(9, 2, 4, 2, 10 * DAY);
-  assert.equal(startFrom({ history: h }).host, AKAM, "half is enough");
-  h.hosts[COSOV].carried = carried(9, 0, 1, 1, 10 * DAY);
-  assert.equal(startFrom({ history: h }), null, "one session is not a pattern");
-  // The record fades: after four days, three sessions weigh about 1.2.
-  assert.equal(startFrom({ now: 14 * DAY }), null);
-  // A record from before sessions were counted says nothing either way.
-  h.hosts[COSOV].carried = { mbps: 9, n: 4, at: 10 * DAY };
-  assert.equal(startFrom({ history: h }), null);
+// As from Auckland: mirrorcosov delivered 3 to 19 Mbps, Akamai 30 to 60.
+const COSOV_SPEEDS = [3.3, 4.5, 6.8, 8.2, 9.2, 10.6, 12.3, 13.6, 18.6, 5.7];
+const AKAM_SPEEDS = [31, 35, 38, 40, 41, 44, 48, 52, 60, 33];
+function aucklandRecord(now) {
+  return fragments(fragments({}, COSOV, COSOV_SPEEDS, now), AKAM, AKAM_SPEEDS, now);
+}
+const startFrom = (over) => routing.pickStart(Object.assign({
+  assigned: COSOV, issued: [COSOV, AKAM], requiredBps: 14e6, history: aucklandRecord(10 * DAY), now: 10 * DAY
+}, over));
+
+test("a session starts on the other issued host when the player's is too often slow for this video", () => {
+  const pick = startFrom({});
+  assert.equal(pick.host, AKAM);
+  assert.ok(pick.fromSlow > 0.8 && pick.toSlow === 0, JSON.stringify(pick));
+  assert.equal(startFrom({ requiredBps: 5e6 }), null, "the same record is fine for a 5 Mbps video");
+  assert.equal(startFrom({ assigned: AKAM }), null, "Akamai keeps up: the player's choice stands");
+});
+
+test("a start needs about two sessions' worth of record on both hosts", () => {
+  const now = 10 * DAY;
+  assert.equal(startFrom({ history: fragments(fragments({}, COSOV, COSOV_SPEEDS.slice(0, 9), now), AKAM, AKAM_SPEEDS, now) }),
+    null, "nine fragments on the player's host");
+  assert.equal(startFrom({ history: fragments(fragments({}, COSOV, COSOV_SPEEDS, now), AKAM, AKAM_SPEEDS.slice(0, 9), now) }),
+    null, "nine on the other");
+  assert.equal(startFrom({ now: now + 2 * DAY }), null, "two days later ten weigh 6.3");
   assert.equal(startFrom({ requiredBps: 0 }), null);
 });
 
-test("the other host must have carried enough for the video, and not be left that often itself", () => {
-  const h = aucklandHistory(10 * DAY);
-  assert.equal(startFrom({ requiredBps: 26e6 }), null, "30 Mbps is under 1.2 x 26");
-  h.hosts[AKAM].carried = carried(30, 2, 2, 1, 10 * DAY);
-  assert.equal(startFrom({ history: h }), null, "left in one session of two");
-  h.hosts[AKAM].carried = carried(null, 0, 3, 0, 10 * DAY);
-  assert.equal(startFrom({ history: h }), null, "never carried enough to be rated");
-  h.hosts[AKAM] = { mbps: 40, n: 40, at: 10 * DAY };
-  assert.equal(startFrom({ history: h }), null, "race samples alone don't count");
-  h.hosts[AKAM].carried = carried(30, 5, 5, 0, 10 * DAY);
+test("the other host must be slow for the video in at most half as many fragments", () => {
+  const now = 10 * DAY;
+  // Akamai cold for a whole session: 8 slow fragments out of 18.
+  const h = fragments(aucklandRecord(now), AKAM, [2, 2, 2, 3, 3, 4, 5, 6], now);
+  assert.equal(startFrom({ history: h, requiredBps: 6e6 }), null, "about 0.44 against mirrorcosov's 0.4");
+  assert.equal(startFrom({ history: h }).host, AKAM, "for a 14 Mbps video mirrorcosov is far worse");
+  // One cold start among a few good sessions doesn't cost Akamai its place.
+  const once = fragments(fragments(aucklandRecord(now), AKAM, AKAM_SPEEDS, now), AKAM, [2.1, 3, 40, 45, 50, 52, 41, 44], now);
+  assert.equal(startFrom({ history: once }).host, AKAM);
   h.hosts[AKAM].streak = 1;
   h.hosts[AKAM].lastKind = "refused";
-  h.hosts[AKAM].lastFailAt = 10 * DAY - HOUR;
+  h.hosts[AKAM].lastFailAt = now - HOUR;
   assert.equal(startFrom({ history: h }), null, "set aside for the region");
 });
 
-test("only hosts Bilibili issued are a start, however well a pool mirror has carried", () => {
-  assert.equal(startFrom({ issued: [COSOV] }), null);
+test("only hosts Bilibili issued are a start, however well a pool mirror has done", () => {
+  const h = fragments(aucklandRecord(10 * DAY), ALI, AKAM_SPEEDS, 10 * DAY);
+  assert.equal(startFrom({ history: h, issued: [COSOV] }), null);
 });
 
-test("each session goes on record with its rate if it carried enough, and whether the video was moved off", () => {
+test("races try first the hosts whose fragments kept up with this video, and those don't sit out a lost race", () => {
   const now = 10 * DAY;
-  let h = routing.recordCarried({}, COSOV, { mbps: 8, left: false }, now);
-  h = routing.recordCarried(h, COSOV, { mbps: null, left: true }, now);
-  h = routing.recordCarried(h, COSOV, { mbps: 20, left: true }, now + 3 * DAY);
-  const c = routing.carriedRate(h, COSOV, now + 3 * DAY);
-  assert.deepEqual(c, { mbps: 16, n: 1.5, sessions: 2, left: 1.5 });
-  assert.equal(h.hosts[COSOV].n, 0, "race samples are kept apart");
-  assert.equal(routing.carriedRate(h, AKAM, now), null);
+  // Race averages, from Auckland: mirrorali loses on round trip.
+  const h = { hosts: {
+    [ALI]: { mbps: 7.6, n: 40, at: now },
+    [TFHW]: { mbps: 4.3, n: 10, at: now },
+    [HW]: { mbps: 3.5, n: 4, at: now }
+  } };
+  fragments(h, ALI, [27, 31, 36, 39, 45, 50, 33, 29], now);
+  fragments(h, HW, [2, 3, 3, 4, 5, 2, 3, 4], now);
+  const pick = (over) => routing.pickChallengers(Object.assign({
+    candidates: [COSOV, AKAM, ALI, TFHW, HW], current: AKAM, issued: [COSOV, AKAM],
+    measured: { [COSOV]: true }, failed: {}, lost: {}, history: h, requiredBps: 14e6, now, random: () => 0.99
+  }, over));
+  // mirrorcosov has no record here: it scores as the typical race average
+  // (4.3) and wins the tie with tf-all-hw as an issued host. mirrorhw, too
+  // often slow, comes after both.
+  assert.deepEqual(pick(), [ALI, COSOV]);
+  assert.deepEqual(pick({ lost: { [ALI]: now - 1000, [COSOV]: now - 1000 } }), [ALI, TFHW],
+    "mirrorali lost the last race on round trip and still races; mirrorcosov sits out");
+  assert.deepEqual(pick({ requiredBps: 40e6 }), [COSOV, TFHW],
+    "for a 40 Mbps video mirrorali is too often slow too, and goes behind the hosts without a record");
 });
 
 // ---- failed hosts ------------------------------------------------------------
